@@ -5,7 +5,7 @@ umask 027
 export LC_ALL=C.UTF-8
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin   # после su в Debian их может не быть
 
-WS_VERSION="0.8.0"
+WS_VERSION="0.9.0"
 PREFIX=${WS_FSROOT:-}   # корень файловой системы: --root DIR (песочница) или WS_FSROOT (тесты)
 SANDBOX=no           # --root: только хранить настройки, сервер не трогать
 DRY_RUN=no
@@ -46,6 +46,7 @@ on_exit() {
     local rc=$?
     trap - EXIT ERR
     if declare -F cms_abort >/dev/null; then cms_abort || err "очистка после установки CMS не завершена: ws site reset"; fi
+    if declare -F mail_abort >/dev/null; then mail_abort || err "очистка почтового сервера не завершена: ws doctor"; fi
     if declare -F backup_cleanup >/dev/null; then backup_cleanup || err "очистка после прерванной команды не завершена"; fi
     [[ -z ${RUN_TMP:-} ]] || rm -f -- "$RUN_TMP"
     # Незавершённое изменение отменяется при любом выходе: ошибка, Ctrl+C, die

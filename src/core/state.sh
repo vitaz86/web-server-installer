@@ -4,8 +4,8 @@
 # Все команды работают одинаково: загрузить -> изменить в памяти -> проверить целиком ->
 # показать разницу -> сохранить одной транзакцией. Файлы читаются как данные, не через source.
 
-SRV_KEYS="web db php node email backup firewall fail2ban swap"
-SITE_KEYS="profile user php node port start db db_name www ssl sftp locked install_cms cms_title cms_user cms_email cms_lang enabled"
+SRV_KEYS="web db php node email backup firewall fail2ban swap mail mail_spam"
+SITE_KEYS="profile user php node port start db db_name www ssl sftp mail locked install_cms cms_title cms_user cms_email cms_lang enabled"
 
 declare -A SRV=() SITE=() SITES=()
 declare -A ORIG_SRV=() ORIG_SITE=() ORIG_SITES=()
@@ -41,6 +41,7 @@ site_new_keys() { # параметры, которых не было в ранн
     local d=$1
     local k
     SITE[$d/sftp]=${SITE[$d/sftp]:-no}
+    SITE[$d/mail]=${SITE[$d/mail]:-none}
     for k in port start; do SITE[$d/$k]=${SITE[$d/$k]:-none}; done
     if [[ ${PROFILE[${SITE[$d/profile]:-}/runtime]:-} == node ]]; then
         [[ ${SITE[$d/start]} != none ]] || SITE[$d/start]=npm
@@ -122,7 +123,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
 server_defaults() {
     SRV[web]=${SRV[web]:-nginx}
     local k
-    for k in db php node email backup firewall fail2ban swap; do SRV[$k]=${SRV[$k]:-none}; done
+    for k in db php node email backup firewall fail2ban swap mail mail_spam; do SRV[$k]=${SRV[$k]:-none}; done
 }
 
 sorted_sites() { # -> SITE_LIST
@@ -138,6 +139,14 @@ server_normalize() {
     SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,} SRV[fail2ban]=${SRV[fail2ban],,}
     if [[ ${SRV[swap],,} == @(auto|none) ]]; then SRV[swap]=${SRV[swap],,}; else SRV[swap]=${SRV[swap]^^}; fi
     for k in db php node; do norm_list "${SRV[$k],,}"; SRV[$k]=$REPLY; done
+    if [[ ${SRV[mail],,} == none ]]; then SRV[mail]=none SRV[mail_spam]=none
+    else
+        norm_domain "${SRV[mail]}" || die "исправьте имя почтового сервера (mail)"
+        SRV[mail]=$REPLY
+        [[ ${SRV[mail_spam]} != none ]] || SRV[mail_spam]=yes
+        norm_yesno "${SRV[mail_spam]}" || die "фильтр спама (mail_spam): только yes или no"
+        SRV[mail_spam]=$REPLY
+    fi
     norm_email "${SRV[email]}" || die "исправьте e-mail"
     SRV[email]=$REPLY
 }
@@ -206,6 +215,7 @@ site_normalize() {
     SITE[$d/ssl]=${SITE[$d/ssl]:-no}
     site_new_keys "$d"
     SITE[$d/enabled]=${SITE[$d/enabled]:-yes}
+    SITE[$d/mail]=${SITE[$d/mail],,}
     if [[ ${SITE[$d/install_cms]} == yes ]]; then
         # Значения для установщика CMS
         [[ ${SITE[$d/cms_title]} != none ]] || SITE[$d/cms_title]=$d
@@ -275,6 +285,13 @@ validate_all() {
     for v in ${SRV[php]//,/ }; do check_version PHP "$v" "${ORIG_SRV[php]:-none}"; done
     for v in ${SRV[node]//,/ }; do check_version Node.js "$v" "${ORIG_SRV[node]:-none}"; done
 
+    if [[ ${SRV[mail]} != none ]]; then
+        d=${SRV[mail]}
+        [[ -n ${SITES[$d]:-} && ${SITE[$d/ssl]:-} == yes && ${SITE[$d/enabled]:-} == yes ]] \
+            || bad "почтовому серверу нужен включённый сайт $d с SSL: от него берётся сертификат. Настроить всё сразу: ws mail setup $d. Выключить почту: ws server set --mail none"
+        [[ ${SRV[web]} != none ]] || bad "почтовому серверу нужен веб-сервер: через него выпускается сертификат"
+    fi
+
     sorted_sites
     for d in "${SITE_LIST[@]}"; do
         p=${SITE[$d/profile]:-}
@@ -314,13 +331,21 @@ validate_all() {
         fi
         if [[ ${SITE[$d/install_cms]} == yes ]]; then
             if [[ ${PROFILE[$p/cli]:-} != yes ]]; then bad "$d: автоматическая установка «${PROFILE[$p/label]:-}» не поддерживается"
-            elif [[ $v == none ]]; then bad "$d: для установки CMS нужна база данных (db)"
+            elif [[ $v == none && -n ${PROFILE[$p/db]:-} ]]; then bad "$d: для установки CMS нужна база данных (db)"
             fi
             [[ ${SITE[$d/cms_user]} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,19}$ ]] || bad "$d: логин администратора: 3-20 латинских букв, цифр и знаков _.-"
             norm_email "${SITE[$d/cms_email]}" && [[ $REPLY != none ]] || bad "$d: нужен e-mail администратора"
             (( ${#SITE[$d/cms_title]} <= 100 )) || bad "$d: название сайта длиннее 100 символов"
             [[ ${SITE[$d/cms_lang]} == ru || ${SITE[$d/cms_lang]} == en ]] || bad "$d: язык CMS: ru или en"
         fi
+        case ${SITE[$d/mail]} in
+            none) ;;
+            relay|local)
+                [[ $rt == php ]] || bad "$d: отправка писем (mail) настраивается только для сайтов на PHP"
+                [[ ${SITE[$d/mail]} != local || ${SRV[mail]} != none ]] || bad "$d: письма отправляются через почтовый сервер ws, а он выключен. Другой способ: ws mail relay $d --host ..." ;;
+            *) bad "$d: отправка писем (mail): relay, local или none" ;;
+        esac
+        if [[ $p == roundcube && ${SRV[mail]} == none && ${SITE[$d/enabled]} == yes ]]; then bad "$d: веб-почта работает только с почтовым сервером: ws mail setup ИМЯ"; fi
         for k in www ssl sftp locked install_cms enabled; do
             [[ ${SITE[$d/$k]} == yes || ${SITE[$d/$k]} == no ]] || bad "$d: $k: только yes или no"
         done

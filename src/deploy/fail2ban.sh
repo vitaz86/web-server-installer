@@ -14,7 +14,7 @@ f2b_logs() { # f2b_logs login|auth: журналы сайтов, по одном
         [[ ${SITE[$d/enabled]} == yes ]] || continue
         if [[ $1 == login ]]; then
             # У Joomla, MODX и PrestaShop вход не отличить от обычной работы в админке
-            case ${PROFILE[${SITE[$d/profile]}/rules]} in wordpress|opencart|drupal) f=$dir/$d.access.log ;; *) continue ;; esac
+            case ${PROFILE[${SITE[$d/profile]}/rules]} in wordpress|opencart|drupal|roundcube) f=$dir/$d.access.log ;; *) continue ;; esac
         else
             [[ ${SITE[$d/locked]} == yes && ${SRV[web]} != caddy ]] || continue
             f=$dir/$d.error.log
@@ -41,7 +41,7 @@ f2b_jail() {
 
 f2b_filter_login() {
     # WordPress: запись, закрытая паролем, отправляется на тот же адрес с action=postpass
-    local url='/+(?:wp-login\.php(?!\?action=postpass)|\S*index\.php\?\S*route=(?:common|account)/login|(?:[a-z-]{2,7}/)?user/login)'
+    local url='/+(?:wp-login\.php(?!\?action=postpass)|\S*index\.php\?\S*route=(?:common|account)/login|(?:[a-z-]{2,7}/)?user/login|(?:index\.php)?\?_task=login)'
     printf '# Создано ws. Считаются все попытки входа, удачные тоже.\n[Definition]\n'
     if [[ ${SRV[web]} == caddy ]]; then
         # Заголовки запроса идут в строке позже, поэтому подделать адрес через них нельзя
@@ -75,7 +75,7 @@ f2b_plan() {
         none) note "fail2ban останется установленным с настройками системы. Выключить: systemctl disable --now fail2ban" ;;
         ssh) say "  fail2ban: 5 неверных паролей SSH или SFTP за 10 минут - блокировка адреса на час, дальше дольше" ;;
         all)
-            say "  fail2ban: блокировка за подбор паролей SSH, SFTP, закрытых сайтов и входа в WordPress, OpenCart и Drupal"
+            say "  fail2ban: блокировка за подбор паролей SSH, SFTP, закрытых сайтов и входа в WordPress, OpenCart, Drupal и веб-почту"
             warn "если сайты работают через Cloudflare или другой прокси, выберите fail2ban = ssh: иначе заблокируется сам прокси" ;;
     esac
 }

@@ -8,7 +8,7 @@ umask 027
 export LC_ALL=C.UTF-8
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin   # после su в Debian их может не быть
 
-WS_VERSION="0.8.0"
+WS_VERSION="0.9.0"
 PREFIX=${WS_FSROOT:-}   # корень файловой системы: --root DIR (песочница) или WS_FSROOT (тесты)
 SANDBOX=no           # --root: только хранить настройки, сервер не трогать
 DRY_RUN=no
@@ -49,6 +49,7 @@ on_exit() {
     local rc=$?
     trap - EXIT ERR
     if declare -F cms_abort >/dev/null; then cms_abort || err "очистка после установки CMS не завершена: ws site reset"; fi
+    if declare -F mail_abort >/dev/null; then mail_abort || err "очистка почтового сервера не завершена: ws doctor"; fi
     if declare -F backup_cleanup >/dev/null; then backup_cleanup || err "очистка после прерванной команды не завершена"; fi
     [[ -z ${RUN_TMP:-} ]] || rm -f -- "$RUN_TMP"
     # Незавершённое изменение отменяется при любом выходе: ошибка, Ctrl+C, die
@@ -165,6 +166,17 @@ confirm() { # подтверждение изменений
     local ok
     ask_yesno ok "$1" yes
     [[ $ok == yes ]] || { say "Отменено, ничего не изменено."; exit 0; }
+}
+
+ask_secret() { # ask_secret ПЕРЕМЕННАЯ "вопрос": без показа на экране; без терминала - строка из stdin
+    local value=""
+    if interactive; then
+        printf '%s: ' "$2" >&2
+        IFS= read -rs value || { printf '\n' >&2; die "ввод прерван, ничего не изменено"; }
+        printf '\n' >&2
+    else IFS= read -r value || true; fi
+    [[ $value != *[[:cntrl:]]* ]] || die "в пароле недопустимые символы"
+    printf -v "$1" '%s' "$value"
 }
 
 # ===== src/core/txn.sh =====
@@ -571,8 +583,8 @@ gen_end() {
 # Все команды работают одинаково: загрузить -> изменить в памяти -> проверить целиком ->
 # показать разницу -> сохранить одной транзакцией. Файлы читаются как данные, не через source.
 
-SRV_KEYS="web db php node email backup firewall fail2ban swap"
-SITE_KEYS="profile user php node port start db db_name www ssl sftp locked install_cms cms_title cms_user cms_email cms_lang enabled"
+SRV_KEYS="web db php node email backup firewall fail2ban swap mail mail_spam"
+SITE_KEYS="profile user php node port start db db_name www ssl sftp mail locked install_cms cms_title cms_user cms_email cms_lang enabled"
 
 declare -A SRV=() SITE=() SITES=()
 declare -A ORIG_SRV=() ORIG_SITE=() ORIG_SITES=()
@@ -608,6 +620,7 @@ site_new_keys() { # параметры, которых не было в ранн
     local d=$1
     local k
     SITE[$d/sftp]=${SITE[$d/sftp]:-no}
+    SITE[$d/mail]=${SITE[$d/mail]:-none}
     for k in port start; do SITE[$d/$k]=${SITE[$d/$k]:-none}; done
     if [[ ${PROFILE[${SITE[$d/profile]:-}/runtime]:-} == node ]]; then
         [[ ${SITE[$d/start]} != none ]] || SITE[$d/start]=npm
@@ -689,7 +702,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
 server_defaults() {
     SRV[web]=${SRV[web]:-nginx}
     local k
-    for k in db php node email backup firewall fail2ban swap; do SRV[$k]=${SRV[$k]:-none}; done
+    for k in db php node email backup firewall fail2ban swap mail mail_spam; do SRV[$k]=${SRV[$k]:-none}; done
 }
 
 sorted_sites() { # -> SITE_LIST
@@ -705,6 +718,14 @@ server_normalize() {
     SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,} SRV[fail2ban]=${SRV[fail2ban],,}
     if [[ ${SRV[swap],,} == @(auto|none) ]]; then SRV[swap]=${SRV[swap],,}; else SRV[swap]=${SRV[swap]^^}; fi
     for k in db php node; do norm_list "${SRV[$k],,}"; SRV[$k]=$REPLY; done
+    if [[ ${SRV[mail],,} == none ]]; then SRV[mail]=none SRV[mail_spam]=none
+    else
+        norm_domain "${SRV[mail]}" || die "исправьте имя почтового сервера (mail)"
+        SRV[mail]=$REPLY
+        [[ ${SRV[mail_spam]} != none ]] || SRV[mail_spam]=yes
+        norm_yesno "${SRV[mail_spam]}" || die "фильтр спама (mail_spam): только yes или no"
+        SRV[mail_spam]=$REPLY
+    fi
     norm_email "${SRV[email]}" || die "исправьте e-mail"
     SRV[email]=$REPLY
 }
@@ -773,6 +794,7 @@ site_normalize() {
     SITE[$d/ssl]=${SITE[$d/ssl]:-no}
     site_new_keys "$d"
     SITE[$d/enabled]=${SITE[$d/enabled]:-yes}
+    SITE[$d/mail]=${SITE[$d/mail],,}
     if [[ ${SITE[$d/install_cms]} == yes ]]; then
         # Значения для установщика CMS
         [[ ${SITE[$d/cms_title]} != none ]] || SITE[$d/cms_title]=$d
@@ -842,6 +864,13 @@ validate_all() {
     for v in ${SRV[php]//,/ }; do check_version PHP "$v" "${ORIG_SRV[php]:-none}"; done
     for v in ${SRV[node]//,/ }; do check_version Node.js "$v" "${ORIG_SRV[node]:-none}"; done
 
+    if [[ ${SRV[mail]} != none ]]; then
+        d=${SRV[mail]}
+        [[ -n ${SITES[$d]:-} && ${SITE[$d/ssl]:-} == yes && ${SITE[$d/enabled]:-} == yes ]] \
+            || bad "почтовому серверу нужен включённый сайт $d с SSL: от него берётся сертификат. Настроить всё сразу: ws mail setup $d. Выключить почту: ws server set --mail none"
+        [[ ${SRV[web]} != none ]] || bad "почтовому серверу нужен веб-сервер: через него выпускается сертификат"
+    fi
+
     sorted_sites
     for d in "${SITE_LIST[@]}"; do
         p=${SITE[$d/profile]:-}
@@ -881,13 +910,21 @@ validate_all() {
         fi
         if [[ ${SITE[$d/install_cms]} == yes ]]; then
             if [[ ${PROFILE[$p/cli]:-} != yes ]]; then bad "$d: автоматическая установка «${PROFILE[$p/label]:-}» не поддерживается"
-            elif [[ $v == none ]]; then bad "$d: для установки CMS нужна база данных (db)"
+            elif [[ $v == none && -n ${PROFILE[$p/db]:-} ]]; then bad "$d: для установки CMS нужна база данных (db)"
             fi
             [[ ${SITE[$d/cms_user]} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,19}$ ]] || bad "$d: логин администратора: 3-20 латинских букв, цифр и знаков _.-"
             norm_email "${SITE[$d/cms_email]}" && [[ $REPLY != none ]] || bad "$d: нужен e-mail администратора"
             (( ${#SITE[$d/cms_title]} <= 100 )) || bad "$d: название сайта длиннее 100 символов"
             [[ ${SITE[$d/cms_lang]} == ru || ${SITE[$d/cms_lang]} == en ]] || bad "$d: язык CMS: ru или en"
         fi
+        case ${SITE[$d/mail]} in
+            none) ;;
+            relay|local)
+                [[ $rt == php ]] || bad "$d: отправка писем (mail) настраивается только для сайтов на PHP"
+                [[ ${SITE[$d/mail]} != local || ${SRV[mail]} != none ]] || bad "$d: письма отправляются через почтовый сервер ws, а он выключен. Другой способ: ws mail relay $d --host ..." ;;
+            *) bad "$d: отправка писем (mail): relay, local или none" ;;
+        esac
+        if [[ $p == roundcube && ${SRV[mail]} == none && ${SITE[$d/enabled]} == yes ]]; then bad "$d: веб-почта работает только с почтовым сервером: ws mail setup ИМЯ"; fi
         for k in www ssl sftp locked install_cms enabled; do
             [[ ${SITE[$d/$k]} == yes || ${SITE[$d/$k]} == no ]] || bad "$d: $k: только yes или no"
         done
@@ -1644,6 +1681,142 @@ CONF
     printf '        proxy_read_timeout 120s;\n        expires off;\n    }\n'
 }
 
+# ===== src/cms/roundcube.sh =====
+# Веб-почта Roundcube. Ставится вместе с почтовым сервером: ws mail setup.
+#
+# В public только два коротких файла. Программа - в private/roundcube, настройки и база SQLite
+# (контакты, подписи, предпочтения) - в private/webmail: обновление программы их не касается.
+profile roundcube label="Веб-почта Roundcube" runtime=php php_min=8.1 php=8.4 db= cli=yes rules=roundcube config=index.php \
+    note="работает только с почтовым сервером ws"
+
+# Картинки и стили Roundcube отдаёт сам: /static.php/skins/...
+web_rules roundcube front='/static\.php/|/static.php?ws='
+nginx_rules_roundcube() {
+    put <<'CONF'
+    location ~ ^/static\.php/ { rewrite ^/static\.php/(.*)$ /static.php?ws=$1 last; }
+    location / { try_files $uri $uri/ =404; }
+CONF
+}
+
+webmail_get() { # webmail_get КАТАЛОГ: скачать и распаковать программу; нужны cms_vars и CMS_TMP
+    github_release roundcube/roundcubemail '1\.7\.\d+' 'roundcubemail-[\d.]+-complete\.tar\.gz'
+    fetch "$REL_URL" "$CMS_TMP/roundcube.tar.gz" "$REL_SHA"
+    rm -rf -- "${1:?}"
+    run_cmd "каталог Roundcube" as_site mkdir -p "$1"
+    run_cmd "распаковка Roundcube" as_site tar -xzf "$CMS_TMP/roundcube.tar.gz" -C "$1" --strip-components=1 --no-same-owner
+    [[ -f $1/public_html/index.php && -f $1/bin/initdb.sh ]] || die "в архиве Roundcube нет нужных файлов: формат изменился"
+    rm -rf -- "${1:?}/installer" "${1:?}/public_html/installer.php"
+    webmail_driver | as_site tee "$1/plugins/password/drivers/ws.php" >/dev/null
+    printf '<?php\nrequire __DIR__ . "/../../webmail/config.inc.php";\n' | as_site tee "$1/config/config.inc.php" >/dev/null
+}
+
+webmail_driver() { # смена пароля: драйвер из состава Roundcube рассчитан на старый Stalwart
+    put <<'CONF'
+<?php
+// Создано ws: пароль ящика меняется через JMAP Stalwart
+class rcube_ws_password
+{
+    public function save($curpass, $newpass, $username)
+    {
+        $set = ['update' => ['singleton' => ['currentSecret' => $curpass, 'secret' => $newpass]]];
+        try {
+            $r = password::get_http_client()->request('POST', rcmail::get_instance()->config->get('password_ws_url'), [
+                'auth' => [$username, $curpass],
+                'json' => ['using' => ['urn:ietf:params:jmap:core', 'urn:stalwart:jmap'], 'methodCalls' => [['x:AccountPassword/set', $set, '0']]],
+                'http_errors' => false, 'timeout' => 20,
+            ]);
+            $d = json_decode((string) $r->getBody(), true)['methodResponses'][0][1] ?? [];
+        } catch (Exception $e) {
+            return PASSWORD_CONNECT_ERROR;
+        }
+        if (array_key_exists('singleton', $d['updated'] ?? [])) return PASSWORD_SUCCESS;
+        $why = $d['notUpdated']['singleton'] ?? [];
+        if (($why['type'] ?? '') === 'invalidProperties') return ['code' => PASSWORD_CONSTRAINT_VIOLATION, 'message' => (string) ($why['description'] ?? '')];
+        return PASSWORD_ERROR;
+    }
+}
+CONF
+}
+
+webmail_config() {
+    put <<CONF
+<?php
+// Создано ws. Свои настройки: config.local.php рядом с этим файлом
+\$config = [];
+\$config['db_dsnw'] = 'sqlite:///' . __DIR__ . '/db.sqlite?mode=0600';
+// Почтовый сервер на этой же машине: имя в сертификате с 127.0.0.1 не совпадает
+\$ws_local = ['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]];
+\$config['imap_host'] = 'ssl://127.0.0.1:993';
+\$config['smtp_host'] = 'ssl://127.0.0.1:465';
+\$config['managesieve_host'] = 'tls://127.0.0.1:4190';
+\$config['imap_conn_options'] = \$config['smtp_conn_options'] = \$config['managesieve_conn_options'] = \$ws_local;
+\$config['des_key'] = '$1';
+\$config['log_dir'] = dirname(__DIR__, 2) . '/logs/';
+\$config['temp_dir'] = dirname(__DIR__, 2) . '/tmp/';
+\$config['plugins'] = ['archive', 'zipdownload', 'markasjunk', 'managesieve', 'password'];
+\$config['password_driver'] = 'ws';
+\$config['password_ws_url'] = 'http://$MAIL_HTTP/jmap';
+\$config['password_confirm_current'] = true;
+\$config['password_minimum_length'] = 10;
+\$config['drafts_mbox'] = 'Drafts';
+\$config['sent_mbox'] = 'Sent Items';
+\$config['junk_mbox'] = 'Junk Mail';
+\$config['trash_mbox'] = 'Deleted Items';
+\$config['identities_level'] = 0;
+if (is_file(__DIR__ . '/config.local.php')) include __DIR__ . '/config.local.php';
+CONF
+}
+
+cms_files_roundcube() {
+    webmail_get "$ROOT/private/roundcube"
+    say "Roundcube $REL_VER"
+}
+cms_setup_roundcube() {
+    run_cmd "каталог настроек Roundcube" as_site install -d -m 700 "$ROOT/private/webmail"
+    webmail_config "$(rand_hex 12)" | as_site tee "$ROOT/private/webmail/config.inc.php" >/dev/null
+    run_cmd "права настроек Roundcube" as_site chmod 600 "$ROOT/private/webmail/config.inc.php"
+    # Создаёт базу при первом обращении и дополняет её после обновления
+    webmail_db "$ROOT/private/roundcube"
+    [[ -s $ROOT/private/webmail/db.sqlite ]] || die "$D: Roundcube не создал базу, подробности: $LOG_DIR/deploy.log"
+    # shellcheck disable=SC2016
+    printf '<?php\nif (isset($_GET["ws"])) $_SERVER["PATH_INFO"] = "/" . $_GET["ws"];\nrequire dirname(__DIR__) . "/private/roundcube/public_html/static.php";\n' | as_site tee "$PUB/static.php" >/dev/null
+    printf '<?php\nrequire dirname(__DIR__) . "/private/roundcube/public_html/index.php";\n' | as_site tee "$PUB/index.php" >/dev/null
+}
+cms_https_roundcube() { :; }   # адрес нигде не записан
+
+webmail_db() { run_cmd "база Roundcube" site_php "$1/bin/updatedb.sh" "--dir=$1/SQL" --package=roundcube; }
+
+webmail_update() {
+    local d cur new old
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/profile]} == roundcube && ${SITE[$d/enabled]} == yes ]] || continue
+        cms_vars "$d"
+        [[ ${SECRET[cms_state]:-} == "done" ]] || continue
+        cur=$(webmail_version "$ROOT/private/roundcube")
+        CMS_TMP=$(mktemp -d); chmod 755 "$CMS_TMP"
+        github_release roundcube/roundcubemail '1\.7\.\d+' 'roundcubemail-[\d.]+-complete\.tar\.gz'
+        if [[ $cur == "$REL_VER" ]]; then say "Roundcube $cur, свежая"
+        else
+            new=$ROOT/private/.roundcube-new old=$ROOT/private/roundcube-old
+            backup_create "$d" -before; say "Копия: ${REPLY#"$PREFIX"}"
+            cms_vars "$d"
+            webmail_get "$new"
+            rm -rf -- "${old:?}"
+            mv -T -- "$ROOT/private/roundcube" "$old"
+            mv -T -- "$new" "$ROOT/private/roundcube"
+            if ! try_cmd "база Roundcube" site_php "$ROOT/private/roundcube/bin/updatedb.sh" "--dir=$ROOT/private/roundcube/SQL" --package=roundcube; then
+                rm -rf -- "${ROOT:?}/private/roundcube"; mv -T -- "$old" "$ROOT/private/roundcube"
+                die "Roundcube $REL_VER не обновил базу, возвращена версия $cur"
+            fi
+            rm -rf -- "${old:?}"
+            log_event "Roundcube обновлён: $cur -> $REL_VER"
+            say "Roundcube обновлён: $cur -> $REL_VER"
+        fi
+        rm -rf -- "${CMS_TMP:?}"; CMS_TMP=""
+    done
+}
+webmail_version() { sed -n "s/^define('RCMAIL_VERSION', '\([^']*\)').*/\1/p" "$1/program/include/iniset.php" 2>/dev/null || true; }
+
 # ===== src/deploy/apache.sh =====
 # Apache: PHP через PHP-FPM, .htaccess работает.
 
@@ -1912,6 +2085,14 @@ backup_all() { # backup_all "" | -auto: сбой одного сайта не м
         say "  $d: готово"
         [[ $1 != -auto || $keep == none ]] || backup_rotate "$d" "$keep"
     done
+    if [[ ${SRV[mail]} != none ]]; then
+        run_isolated mail_backup "$1"
+        if (( LAST_RC )); then failed+=" почта"
+        else
+            say "  почта: готово"
+            [[ $1 != -auto || $keep == none ]] || mail_backup_rotate "$keep"
+        fi
+    fi
     if [[ -n $failed ]]; then
         log_event "копии не созданы:$failed"
         die "копии не созданы:$failed"
@@ -1926,6 +2107,14 @@ backup_list() {
         any=yes
         printf '  %6s МБ  %s\n' "$(du -m -- "$f" | cut -f1)" "${f#"$PREFIX"}"
     done
+    if [[ -z ${1:-} || $1 == mail ]]; then
+        mail_backup_dir
+        for f in "$REPLY"/mail-*.tar; do
+            [[ -f $f ]] || continue
+            any=yes
+            printf '  %6s МБ  %s\n' "$(du -m -- "$f" | cut -f1)" "${f#"$PREFIX"}"
+        done
+    fi
     [[ $any == yes ]] || say "Копий пока нет. Создать: ws backup create all"
 }
 
@@ -1936,6 +2125,7 @@ backup_open() { # прочитать описание копии -> BK_DOMAIN BK
         got=$(sha256sum < "$file")
         [[ ${got%% *} == "$(cat -- "$file.sha256")" ]] || die "копия повреждена: контрольная сумма не совпала"
     fi
+    [[ ${file##*/} != mail-*.tar ]] || die "это копия почты. Восстановить: ws mail restore ФАЙЛ"
     run_cmd "проверка копии" gzip -t "$file"
     BK_WORK=$(mktemp -d)
     run_cmd "чтение копии" tar -xzf "$file" -C "$BK_WORK" --no-same-owner --occurrence=1 site.conf info secrets db.sql
@@ -2247,6 +2437,7 @@ restore_new() { # сайта ещё нет: создать его по опис�
         SITE[$DOMAIN/locked]=yes
         SITE[$DOMAIN/www]=no
     fi
+    [[ ${BK[mail]:-none} == none ]] || note "Отправку писем для $DOMAIN настройте заново: ws mail relay $DOMAIN"
     if [[ $FILL_CLONE == yes ]]; then state_finish "копия $BK_DOMAIN на $DOMAIN"; else state_finish "восстановлен сайт $DOMAIN"; fi
 }
 
@@ -2300,7 +2491,7 @@ cmd_backup() {
     case $sub in
         list) (( $# <= 1 )) || die "лишний параметр: $2"; backup_list "${1:-}"; return ;;
         create|check) ;;
-        *) die "использование: ws backup create all|ДОМЕН, ws backup list [ДОМЕН], ws backup check ФАЙЛ" ;;
+        *) die "использование: ws backup create all|mail|ДОМЕН, ws backup list [ДОМЕН], ws backup check ФАЙЛ" ;;
     esac
     on_server
     target=${1:-}
@@ -2316,7 +2507,12 @@ cmd_backup() {
     [[ ${2:-} != --auto ]] || WS_LOCK_WAIT=${WS_LOCK_WAIT:-3600}
     take_lock
     state_load   # пока ждали, настройки могли измениться
-    if [[ $target == all ]]; then
+    if [[ $target == mail ]]; then
+        (( $# == 1 )) || die "лишний параметр: $2"
+        [[ ${SRV[mail]} != none ]] || die "почтового сервера нет. Установить: ws mail setup ИМЯ"
+        mail_backup ""
+        say "Копия: ${REPLY#"$PREFIX"}"
+    elif [[ $target == all ]]; then
         [[ -z ${2:-} || $2 == --auto ]] || die "лишний параметр: $2"
         backup_all "${2:+-auto}"
     else
@@ -2468,7 +2664,7 @@ site_purge() {
     [[ -z $(user_home "$u") ]] || run_cmd "удаление пользователя $u" userdel "$u"
     if getent group "$u" >/dev/null; then run_cmd "удаление группы $u" groupdel "$u"; fi
     if [[ -d $PREFIX/etc/letsencrypt/live/ws-$d ]]; then run_cmd "удаление сертификата $d" certbot delete --non-interactive --cert-name "ws-$d"; fi
-    rm -f -- "${ETC_DIR:?}/secrets/${d:?}" "${ETC_DIR:?}/env/${d:?}" "${ETC_DIR:?}/ssl/${d:?}.crt" "${ETC_DIR:?}/ssl/${d:?}.key"
+    rm -f -- "${ETC_DIR:?}/secrets/${d:?}" "${ETC_DIR:?}/env/${d:?}" "${ETC_DIR:?}/ssl/${d:?}.crt" "${ETC_DIR:?}/ssl/${d:?}.key" "${PREFIX}/etc/ws-mail/${d:?}.conf"
     say "Сайт $d удалён. Копия: ${copy#"$PREFIX"}"
 }
 
@@ -2797,9 +2993,9 @@ cms_clean() { # вернуть заготовку и пустую базу; вы
     local d=$1
     CMS_BUSY=""
     cms_vars "$d"
-    rm -rf -- "${PUB:?}" "${ROOT:?}/private/storage" "${ROOT:?}/private/drupal" "${ROOT:?}/tmp/ws-unpack" "${ROOT:?}/tmp/ws-outer"
+    rm -rf -- "${PUB:?}" "${ROOT:?}/private/storage" "${ROOT:?}/private/drupal" "${ROOT:?}/private/roundcube" "${ROOT:?}/private/webmail" "${ROOT:?}/tmp/ws-unpack" "${ROOT:?}/tmp/ws-outer"
     make_public "$d"
-    db_recreate "$d" || return 1
+    [[ ${SITE[$d/db]} == none ]] || db_recreate "$d" || return 1
     secret_set "$d" cms_state none cms_admin ""
 }
 
@@ -2816,9 +3012,11 @@ cms_install() {
     [[ ${SECRET[cms_state]:-none} != done ]] || return 0
     head_ "Установка ${PROFILE[$P/label]} на $d"
     is_placeholder "$PUB" || die "$d: в public уже есть файлы, CMS поверх них не ставлю"
-    n=$(db_count "$d")
-    [[ $n == 0 ]] || die "$d: в базе ${SITE[$d/db_name]} уже есть таблицы, CMS поверх них не ставлю"
-    [[ -n ${SECRET[db_password]:-} ]] || die "$d: пароль базы неизвестен. Задать новый: ws db password $d"
+    if [[ ${SITE[$d/db]} != none ]]; then
+        n=$(db_count "$d")
+        [[ $n == 0 ]] || die "$d: в базе ${SITE[$d/db_name]} уже есть таблицы, CMS поверх них не ставлю"
+        [[ -n ${SECRET[db_password]:-} ]] || die "$d: пароль базы неизвестен. Задать новый: ws db password $d"
+    fi
 
     CMS_TMP=$(mktemp -d); chmod 755 "$CMS_TMP"
     # Пароль: OpenCart принимает не больше 20 символов, Joomla - не меньше 12
@@ -2828,14 +3026,16 @@ cms_install() {
     rm -f -- "$PUB/index.html"
     "cms_files_$RULES"
     export C_TITLE=${SITE[$d/cms_title]} C_USER=${SITE[$d/cms_user]} C_EMAIL=${SITE[$d/cms_email]} \
-        C_PASS=${SECRET[cms_password]} C_DBPASS=${SECRET[db_password]}
+        C_PASS=${SECRET[cms_password]} C_DBPASS=${SECRET[db_password]:-}
     "cms_setup_$RULES"
     unset C_TITLE C_USER C_EMAIL C_PASS C_DBPASS
     n=${PROFILE[$P/installer]:-}
     [[ -z $n ]] || rm -rf -- "${PUB:?}/$n"
     [[ -s $PUB/${PROFILE[$P/config]} ]] || die "$d: установщик не создал ${PROFILE[$P/config]}, подробности: $LOG_DIR/deploy.log"
-    n=$(db_count "$d")
-    [[ $n != 0 ]] || die "$d: установщик не создал таблицы в базе, подробности: $LOG_DIR/deploy.log"
+    if [[ ${SITE[$d/db]} != none ]]; then
+        n=$(db_count "$d")
+        [[ $n != 0 ]] || die "$d: установщик не создал таблицы в базе, подробности: $LOG_DIR/deploy.log"
+    fi
     site_modes "$d"
     CMS_BUSY=""
     secret_set "$d" cms_state done cms_scheme "$SCHEME"
@@ -2876,14 +3076,17 @@ cms_https_sync() { # сертификат мог появиться уже по�
 }
 
 cms_cron() { # задания установленных CMS -> текст
-    local d f
+    local d f php
     for d in "${SITE_LIST[@]}"; do
         secret_load "$d"
         # Клон не должен рассылать письма и обрабатывать заказы, пока его не открыли
         [[ ${SECRET[cms_clone]:-} != yes || ${SITE[$d/locked]} == no ]] || continue
+        php=/usr/bin/php${SITE[$d/php]}
+        # Консольный PHP настройки пула не читает
+        if [[ ${SITE[$d/mail]} != none ]]; then relay_cmd "$d"; php+=" -d sendmail_path='$REPLY'"; fi
         f=cms_cron_${PROFILE[${SITE[$d/profile]}/rules]:-}
         if [[ ${SITE[$d/enabled]} == yes && -s $PREFIX/var/www/$d/public/${PROFILE[${SITE[$d/profile]}/config]:-.} ]] && declare -F "$f" >/dev/null; then
-            printf '*/5 * * * * %s %s >/dev/null 2>&1\n' "${SITE[$d/user]}" "$("$f" "/usr/bin/php${SITE[$d/php]}" "/var/www/$d/public")"
+            printf '*/5 * * * * %s %s >/dev/null 2>&1\n' "${SITE[$d/user]}" "$("$f" "$php" "/var/www/$d/public")"
         fi
     done
 }
@@ -3133,6 +3336,7 @@ deploy_check() { # до вопроса «Продолжить?»: всё, что
     web_check
     db_check
     node_check
+    mail_check
     fw_check
     (( ${#ERRORS[@]} == 0 )) && return 0
     for v in "${ERRORS[@]}"; do err "$v"; done
@@ -3153,6 +3357,7 @@ deploy_plan() { # что произойдёт на сервере
     web_managed
     if [[ -n $REPLY && $REPLY != "${SRV[web]}" ]]; then warn "${LABEL[$REPLY]} будет остановлен, сайты прервутся на несколько секунд"; fi
     web_notes
+    mail_plan
     fw_plan
     f2b_plan
     swap_plan
@@ -3170,6 +3375,8 @@ configs_write() {
     php_write
     web_write
     node_write
+    mail_write
+    relay_write
     logrotate_write
     cron=$(cms_cron)
     [[ -z $cron ]] || gen_file /etc/cron.d/ws 644 "# Создано ws: планировщики CMS."$'\n'"$cron"
@@ -3216,6 +3423,8 @@ deploy_files_plan() { # для --dry-run
     sftp_write
     gen_cleanup /etc/php/
     gen_cleanup /etc/systemd/system/ws-app-
+    gen_cleanup "$UNIT_DIR/$MAIL_UNIT"
+    gen_cleanup "$MAIL_ETC/"
     (( ${#GEN_CHANGED[@]} )) || say "  нет, всё уже соответствует настройкам"
 }
 
@@ -3229,6 +3438,7 @@ configs_deploy() { # все конфиги одной транзакцией
     # Новые пулы работают до переключения веб-сервера, старые убираются после него
     php_apply
     web_apply
+    mail_apply
     node_apply
     GEN_CHANGED=()
     gen_cleanup /etc/php/
@@ -3282,6 +3492,7 @@ deploy() {
     fw_deploy
     ssl_deploy
     [[ $SSL_CHANGED == no ]] || configs_deploy
+    mail_deploy
     cms_deploy
     [[ $CMS_CHANGED == no ]] || configs_deploy   # задания планировщика
     f2b_deploy
@@ -3318,7 +3529,7 @@ f2b_logs() { # f2b_logs login|auth: журналы сайтов, по одном
         [[ ${SITE[$d/enabled]} == yes ]] || continue
         if [[ $1 == login ]]; then
             # У Joomla, MODX и PrestaShop вход не отличить от обычной работы в админке
-            case ${PROFILE[${SITE[$d/profile]}/rules]} in wordpress|opencart|drupal) f=$dir/$d.access.log ;; *) continue ;; esac
+            case ${PROFILE[${SITE[$d/profile]}/rules]} in wordpress|opencart|drupal|roundcube) f=$dir/$d.access.log ;; *) continue ;; esac
         else
             [[ ${SITE[$d/locked]} == yes && ${SRV[web]} != caddy ]] || continue
             f=$dir/$d.error.log
@@ -3345,7 +3556,7 @@ f2b_jail() {
 
 f2b_filter_login() {
     # WordPress: запись, закрытая паролем, отправляется на тот же адрес с action=postpass
-    local url='/+(?:wp-login\.php(?!\?action=postpass)|\S*index\.php\?\S*route=(?:common|account)/login|(?:[a-z-]{2,7}/)?user/login)'
+    local url='/+(?:wp-login\.php(?!\?action=postpass)|\S*index\.php\?\S*route=(?:common|account)/login|(?:[a-z-]{2,7}/)?user/login|(?:index\.php)?\?_task=login)'
     printf '# Создано ws. Считаются все попытки входа, удачные тоже.\n[Definition]\n'
     if [[ ${SRV[web]} == caddy ]]; then
         # Заголовки запроса идут в строке позже, поэтому подделать адрес через них нельзя
@@ -3379,7 +3590,7 @@ f2b_plan() {
         none) note "fail2ban останется установленным с настройками системы. Выключить: systemctl disable --now fail2ban" ;;
         ssh) say "  fail2ban: 5 неверных паролей SSH или SFTP за 10 минут - блокировка адреса на час, дальше дольше" ;;
         all)
-            say "  fail2ban: блокировка за подбор паролей SSH, SFTP, закрытых сайтов и входа в WordPress, OpenCart и Drupal"
+            say "  fail2ban: блокировка за подбор паролей SSH, SFTP, закрытых сайтов и входа в WordPress, OpenCart, Drupal и веб-почту"
             warn "если сайты работают через Cloudflare или другой прокси, выберите fail2ban = ssh: иначе заблокируется сам прокси" ;;
     esac
 }
@@ -3470,6 +3681,7 @@ fw_plan() { # что изменится, до подтверждения
     ssh_ports
     (( ${#SSH_PORTS[@]} )) || { warn "порт SSH определить не удалось, поэтому файрвол не будет включён"; return 0; }
     [[ ${SRV[web]} == none ]] || web=", 80, 443"
+    [[ ${SRV[mail]} == none ]] || web+=", почта ${MAIL_PORTS// /, }"
     p="${SSH_PORTS[*]}"
     head_ "Файрвол"
     say "  будет включён ufw, снаружи останутся порты: SSH ${p// /, }$web"
@@ -3479,6 +3691,7 @@ fw_plan() { # что изменится, до подтверждения
             if [[ $proto == t ]]; then
                 [[ " ${SSH_PORTS[*]} " != *" $p "* ]] || continue
                 [[ ${SRV[web]} == none || ( $p != 80 && $p != 443 ) ]] || continue
+                [[ ${SRV[mail]} == none || " $MAIL_PORTS " != *" $p "* ]] || continue
             else [[ $p != 68 && $p != 546 ]] || continue; fi   # DHCP ufw пропускает сам
             extra+="${extra:+, }$p/${proto}"; extra=${extra/%\/t//tcp}; extra=${extra/%\/u//udp}
             [[ $name == "?" ]] || extra+=" ($name)"
@@ -3522,9 +3735,554 @@ fw_deploy() {
 }
 
 fw_web_ports() {
+    fw_mail_ports
     [[ ${SRV[web]} != none ]] || return 0
     run_cmd "порт 80 в файрволе" ufw allow 80/tcp
     run_cmd "порт 443 в файрволе" ufw allow 443/tcp
+}
+
+fw_mail_ports() {
+    local p added
+    if [[ ${SRV[mail]} != none ]]; then
+        for p in $MAIL_PORTS; do run_cmd "порт почты $p в файрволе" ufw allow "$p/tcp" comment ws-mail; done
+        return 0
+    fi
+    # Закрываются только порты, которые открыл ws
+    added=$(LC_ALL=C ufw show added 2>/dev/null) || added=""
+    for p in $MAIL_PORTS; do
+        if grep -Eq "^ufw allow $p/tcp comment 'ws-mail'" <<<"$added"; then run_cmd "порт почты $p в файрволе" ufw delete allow "$p/tcp"; fi
+    done
+}
+
+# ===== src/deploy/mail.sh =====
+# Почтовый сервер Stalwart: SMTP, IMAP, подписи DKIM и фильтр спама в одной программе.
+#
+# /opt/stalwart/1.4.0 - программа, current - ссылка на рабочую версию; /var/lib/stalwart - вся почта.
+# Домены, ящики и псевдонимы хранит сам Stalwart, ws управляет ими через его программу stalwart-cli.
+# Управление слушает только 127.0.0.1. Имя сервера - обычный сайт ws: от него сертификат и веб-почта.
+
+MAIL_DIR=/opt/stalwart MAIL_DATA=/var/lib/stalwart MAIL_ETC=/etc/stalwart
+MAIL_HTTP=127.0.0.1:8480
+MAIL_UNIT=ws-mail.service
+MAIL_PORTS="25 465 587 993"
+# Формат настроек меняется между ветками, поэтому обновления берутся только из проверенной
+MAIL_BRANCH=1.4 MAIL_VER=1.4.0 MAIL_CLI_VER=2.0.2
+declare -A MAIL_SHA=(
+    [server/x86_64]=e58c4731a9825bb2e0d0a63108c055cc809d8130558592602ff8068750027f52
+    [server/aarch64]=d8d558b280e809d80ceffa411dd0fa5317c6b26da389fdd42c9f82202b1b7ceb
+    [cli/x86_64]=ec7ccb20e18d3ab734bcb385b5bb42e844da86910e2ed89b1f95ca7c08181f6f
+    [cli/aarch64]=006d996a79e9a6f2c464a17e90cd71e4d8c2bffb1c7badcfd51c7d550692e8ce
+)
+MAIL_RESTART=no
+MAIL_USER="" MAIL_PASS=""   # вход ws в управление
+MAIL_TMP="" MAIL_RECOVERY=no MAIL_BK_ON=no MAIL_SWAPPED=no
+
+mail_arch() { REPLY=${WS_ARCH:-$(uname -m)}; [[ -n ${MAIL_SHA[server/$REPLY]:-} ]]; }
+mail_current() { REPLY=$(readlink "$PREFIX$MAIL_DIR/current" 2>/dev/null) || REPLY=""; }
+
+# --- проверки и план ---
+
+mail_check() { # для deploy_check
+    local p d
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/mail]} != none ]] || continue
+        secret_load "$d"
+        [[ -n ${SECRET[mail_host]:-} ]] || bad "$d: не заданы параметры отправки писем: ws mail relay $d --host ..."
+    done
+    [[ ${SRV[mail]} != none ]] || return 0
+    mail_arch || bad "почта: у Stalwart нет сборки для процессора $REPLY"
+    if [[ -e $PREFIX$MAIL_ETC/config.json ]] && ! grep -qs " $MAIL_ETC/config.json\$" "$LIB_DIR/manifest"; then
+        bad "Stalwart уже настроен не через ws ($MAIL_ETC/config.json), изменять его не буду"
+    fi
+    for p in $MAIL_PORTS; do
+        port_holder "$p"
+        [[ -z $REPLY || $REPLY == stalwart ]] || bad "порт $p занят: $REPLY. Два почтовых сервера вместе не работают, прежний нужно остановить"
+    done
+}
+
+mail_plan() { # для deploy_plan
+    local mem
+    if [[ ${SRV[mail]} == none ]]; then
+        [[ ${ORIG_SRV[mail]:-none} == none ]] || warn "почтовый сервер остановится и перестанет принимать письма. Ящики останутся в $MAIL_DATA"
+        return 0
+    fi
+    [[ ! -x $PREFIX$MAIL_DIR/current/stalwart ]] || return 0
+    head_ "Почтовый сервер"
+    say "  Stalwart $MAIL_VER будет загружен с github.com в $MAIL_DIR"
+    say "  имя сервера: ${SRV[mail]}, порты: ${MAIL_PORTS// /, }"
+    if [[ -r $SYSROOT/proc/meminfo ]]; then
+        mem=$(awk '$1=="MemTotal:"{print int($2/1024)}' "$SYSROOT/proc/meminfo")
+        (( mem >= 1400 )) || warn "памяти $mem МБ: для почты вместе с сайтами лучше от 2 ГБ"
+    fi
+    note "Получится ли отправлять письма с этого сервера: ws mail check ${SRV[mail]}"
+}
+
+# --- файлы ---
+
+mail_unit_text() {
+    put <<CONF
+# Создано ws.
+[Unit]
+Description=ws: почтовый сервер Stalwart
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=stalwart
+Group=stalwart
+UMask=0077
+# Только на время первой настройки, потом файла нет
+EnvironmentFile=-/run/ws-mail.env
+ExecStart=$MAIL_DIR/current/stalwart --config=$MAIL_ETC/config.json
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=$MAIL_DATA
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+CONF
+}
+
+mail_write() { # из configs_write
+    local text
+    [[ ${SRV[mail]} != none ]] || return 0
+    text=$(mail_unit_text)
+    gen_file "$UNIT_DIR/$MAIL_UNIT" 644 "$text"
+    gen_file "$MAIL_ETC/config.json" 644 "{\"@type\":\"RocksDb\",\"path\":\"$MAIL_DATA/\"}"
+    text=$(put <<CONF
+#!/bin/sh
+# Создано ws: почтовый сервер работает не от root и читает копию сертификата.
+[ "\${RENEWED_LINEAGE##*/}" = "ws-${SRV[mail]}" ] || exit 0
+install -m 640 -o root -g stalwart "\$RENEWED_LINEAGE/fullchain.pem" $MAIL_ETC/tls/mail.crt &&
+install -m 640 -o root -g stalwart "\$RENEWED_LINEAGE/privkey.pem" $MAIL_ETC/tls/mail.key &&
+systemctl reload ws-mail
+CONF
+)
+    gen_file /etc/letsencrypt/renewal-hooks/deploy/ws-mail 755 "$text"
+}
+
+mail_apply() { # в общей транзакции, до удаления лишних файлов
+    if [[ ${SRV[mail]} == none && -n ${GEN_OLD[$UNIT_DIR/$MAIL_UNIT]:-} && -e $PREFIX$UNIT_DIR/$MAIL_UNIT ]]; then
+        run_cmd "остановка почтового сервера" systemctl disable --now "$MAIL_UNIT"
+        NODE_RESTORE+=" $MAIL_UNIT"
+    fi
+    if gen_changed "$UNIT_DIR/$MAIL_UNIT" || gen_changed "$MAIL_ETC/"; then
+        MAIL_RESTART=yes
+        run_cmd "настройки systemd" systemctl daemon-reload
+    fi
+    gen_cleanup "$UNIT_DIR/$MAIL_UNIT"
+    gen_cleanup "$MAIL_ETC/"
+}
+
+# --- установка ---
+
+mail_release() { # mail_release server|cli ВЕРСИЯ -> MAIL_URL MAIL_SUM
+    local arch file
+    mail_arch || die "почта: нет сборки для процессора $REPLY"
+    arch=$REPLY
+    if [[ $1 == server ]]; then file=stalwart/releases/download/v$2/stalwart-$arch-unknown-linux-gnu.tar.gz
+    else file=cli/releases/download/v$2/stalwart-cli-$arch-unknown-linux-gnu.tar.xz; fi
+    MAIL_URL=https://github.com/stalwartlabs/$file MAIL_SUM=""
+    if [[ $2 == "$MAIL_VER" || $1 == cli ]]; then MAIL_SUM=${MAIL_SHA[$1/$arch]}
+    else
+        MAIL_SUM=$(curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -m 60 "$MAIL_URL.sha256") || MAIL_SUM=""
+        MAIL_SUM=${MAIL_SUM%% *}
+    fi
+    [[ $MAIL_SUM =~ ^[0-9a-f]{64}$ ]] || die "Stalwart $2: не удалось получить контрольную сумму"
+}
+
+mail_install() { # mail_install ВЕРСИЯ: положить рядом, ссылку current не трогать
+    local v=$1 dir=$PREFIX$MAIL_DIR tmp
+    [[ ! -x $dir/$v/stalwart ]] || return 0
+    run_cmd "каталог $MAIL_DIR" install -d -m 755 "$dir"
+    rm -rf -- "${dir:?}"/.new.*
+    tmp=$(mktemp -d "$dir/.new.XXXXXX")
+    mkdir "$tmp/x" "$tmp/c"
+    mail_release server "$v"; fetch "$MAIL_URL" "$tmp/server.tar.gz" "$MAIL_SUM"
+    mail_release cli "$MAIL_CLI_VER"; fetch "$MAIL_URL" "$tmp/cli.tar.xz" "$MAIL_SUM"
+    run_cmd "распаковка Stalwart $v" tar -xzf "$tmp/server.tar.gz" -C "$tmp/x" --no-same-owner stalwart
+    run_cmd "распаковка stalwart-cli" tar -xJf "$tmp/cli.tar.xz" -C "$tmp/c" --no-same-owner --strip-components=1
+    mv -- "$tmp/c/stalwart-cli" "$tmp/x/stalwart-cli"
+    chmod 755 "$tmp/x" "$tmp/x/stalwart" "$tmp/x/stalwart-cli"
+    run_cmd "проверка stalwart-cli" "$tmp/x/stalwart-cli" --version
+    rm -rf -- "${dir:?}/${v:?}"
+    mv -T -- "$tmp/x" "$dir/$v"
+    rm -rf -- "${tmp:?}"
+    say "Stalwart $v загружен."
+}
+mail_use() { # переключить ссылку на версию
+    ln -sfn "$1" "$PREFIX$MAIL_DIR/current.new"
+    mv -fT -- "$PREFIX$MAIL_DIR/current.new" "$PREFIX$MAIL_DIR/current"
+}
+
+mail_cert() { # копия сертификата сайта; код 1, если ничего не изменилось
+    local dir=$PREFIX$MAIL_ETC/tls
+    ssl_select "${SRV[mail]}"
+    [[ $CERT_KIND != none ]] || die "${SRV[mail]}: для почты нужен SSL"
+    if cmp -s "$PREFIX$CERT_CRT" "$dir/mail.crt" && cmp -s "$PREFIX$CERT_KEY" "$dir/mail.key"; then return 1; fi
+    run_cmd "сертификат почты" install -m 640 -o root -g stalwart "$PREFIX$CERT_CRT" "$dir/mail.crt"
+    run_cmd "ключ почты" install -m 640 -o root -g stalwart "$PREFIX$CERT_KEY" "$dir/mail.key"
+}
+
+# --- управление ---
+
+mail_auth() { # -> MAIL_USER MAIL_PASS
+    read -r MAIL_USER MAIL_PASS < <(secret_load mail; printf '%s %s\n' "${SECRET[admin]:-}" "${SECRET[admin_password]:-}") || true
+}
+mail_cli() { # пароль - через окружение: в списке процессов его не видно
+    mkdir -p "$LIB_DIR/mail"
+    HOME=$LIB_DIR/mail STALWART_URL=http://$MAIL_HTTP STALWART_USER=$MAIL_USER STALWART_PASSWORD=$MAIL_PASS \
+        "$PREFIX$MAIL_DIR/current/stalwart-cli" "$@" </dev/null
+}
+mail_login() { mail_auth; [[ -n $MAIL_USER ]] && mail_cli query Domain --json --fields name >/dev/null 2>&1; }
+
+mail_do() { # mail_do "что" СТРОКИ_ПЛАНА: внутри могут быть пароли, поэтому файл только для root
+    MAIL_TMP=$(mktemp)
+    printf '%s\n' "$2" > "$MAIL_TMP"
+    run_cmd "$1" mail_cli apply --file "$MAIL_TMP"
+    rm -f -- "$MAIL_TMP"; MAIL_TMP=""
+}
+
+mail_rows() { # mail_rows ОБЪЕКТ поле...: по строке на запись, поля через табуляцию, пустое поле - «-»
+    local obj=$1 x list="" out; shift
+    for x in "$@"; do list+="${list:+,}${x%%.*}"; done
+    out=$(mail_cli query "$obj" --json --fields "$list" 2>/dev/null) || return 1
+    [[ -n $out ]] || return 0
+    python3 -c '
+import json, sys
+def text(v):
+    if isinstance(v, dict):
+        v = ",".join("%s@%s" % (i["name"], i["domainId"]) if isinstance(i, dict) and "domainId" in i else str(k) for k, i in v.items())
+    return "-" if v is None or v == "" else " ".join(str(v).split())
+for line in sys.stdin:
+    if not line.strip(): continue
+    row, out = json.loads(line), []
+    for f in sys.argv[1:]:
+        v = row
+        for k in f.split("."): v = v.get(k) if isinstance(v, dict) else None
+        out.append(text(v))
+    print("\t".join(out))
+' "$@" <<<"$out"
+}
+
+json_str() { # -> REPLY в кавычках; управляющие символы отклоняются раньше
+    local t=${1//\\/\\\\}
+    REPLY="\"${t//\"/\\\"}\""
+}
+
+mail_wait() { # пока не ответит управление
+    local i
+    for (( i = 0; i < ${WS_MAIL_WAIT:-120}; i++ )); do
+        ! curl -s --noproxy '*' -o /dev/null -m 2 "http://$MAIL_HTTP/" || return 0
+        sleep 0.5
+    done
+    return 1
+}
+mail_restart() {
+    run_cmd "запуск почтового сервера" systemctl restart "$MAIL_UNIT"
+    mail_wait || die "почтовый сервер не запустился. Причина: journalctl -u ws-mail -n 50"
+    MAIL_RESTART=no
+}
+
+mail_config() { # все настройки сервера; повторное применение ничего не портит
+    local h=${SRV[mail]} pass a x out="'mx'" list="" n=0 name proto addr tls
+    json_str "$h"; h=$REPLY
+    secret_load mail
+    json_str "${SECRET[admin_password]}"; pass=$REPLY
+    a="[::]"; [[ -e $SYSROOT/proc/net/if_inet6 ]] || a=0.0.0.0
+    for x in "smtp smtp $a:25" "submissions smtp $a:465 tls" "submission smtp $a:587" "imaps imap $a:993 tls" \
+        "sieve manageSieve 127.0.0.1:4190" "ws-control http $MAIL_HTTP plain"; do
+        read -r name proto addr tls <<<"$x"
+        n=$((n + 1))
+        list+="${list:+,}\"l$n\":{\"name\":\"$name\",\"protocol\":\"$proto\",\"bind\":{\"$addr\":true}"
+        case $tls in tls) list+=',"implicitTls":true' ;; plain) list+=',"useTls":false' ;; esac
+        list+="}"
+    done
+    # Ключи DKIM владелец вписывает в DNS руками: сами собой они меняться не должны
+    put <<CONF
+{"@type":"upsert","object":"Domain","matchOn":["name"],"value":{"host":{"name":$h,"certificateManagement":{"@type":"Manual"},"dkimManagement":{"@type":"Automatic","rotateAfter":315360000000},"dnsManagement":{"@type":"Manual"}}}}
+{"@type":"upsert","object":"Certificate","matchOn":["certificate"],"value":{"crt":{"certificate":{"@type":"File","filePath":"$MAIL_ETC/tls/mail.crt"},"privateKey":{"@type":"File","filePath":"$MAIL_ETC/tls/mail.key"}}}}
+{"@type":"update","object":"SystemSettings","value":{"defaultHostname":$h,"defaultDomainId":"#host","defaultCertificateId":"#crt"}}
+{"@type":"reconcile","object":"NetworkListener","matchOn":["name"],"value":{$list}}
+{"@type":"upsert","object":"Account","matchOn":["name","domainId"],"value":{"adm":{"@type":"User","name":"ws-admin","domainId":"#host","roles":{"@type":"Admin"},"credentials":{"0":{"@type":"Password","secret":$pass}}}}}
+{"@type":"upsert","object":"AllowedIp","matchOn":["address"],"value":{"lo":{"address":"127.0.0.1"}}}
+{"@type":"reconcile","object":"Tracer","matchOn":["@type"],"value":{"log":{"@type":"Stdout","enable":true,"level":"info","ansi":false}}}
+{"@type":"update","object":"DataRetention","value":{"backupTarget":{"@type":"Disabled"}}}
+{"@type":"update","object":"SpamSettings","value":{"enable":$([[ ${SRV[mail_spam]} == no ]] && echo false || echo true)}}
+{"@type":"upsert","object":"MtaInboundThrottle","matchOn":["description"],"value":{"ip":{"description":"Sender IP throttle","enable":true,"key":{"remoteIp":true},"match":{"match":{"0":{"if":"remote_ip == '127.0.0.1' || remote_ip == '::1'","then":"false"}},"else":"true"},"rate":{"count":5,"period":1000}},"rcpt":{"description":"Sender address to recipient throttle","enable":true,"key":{"senderDomain":true,"rcpt":true},"match":{"match":{"0":{"if":"!is_empty(authenticated_as)","then":"false"}},"else":"true"},"rate":{"count":25,"period":3600000}},"box":{"description":"ws: letters per mailbox","enable":true,"key":{"authenticatedAs":true},"match":{"match":{"0":{"if":"!is_empty(authenticated_as)","then":"true"}},"else":"false"},"rate":{"count":300,"period":3600000}}}}
+CONF
+    if [[ -n ${SECRET[out_host]:-} ]]; then
+        out="'ws-relay'"
+        json_str "${SECRET[out_user]}"; x=$REPLY
+        json_str "${SECRET[out_password]}"
+        printf '{"@type":"upsert","object":"MtaRoute","matchOn":["name"],"value":{"r":{"@type":"Relay","name":"ws-relay","host":"%s","port":%s,"implicitTls":%s,"auth":{"@type":"Basic","username":%s,"secret":{"@type":"Value","secret":%s}}}}}\n' \
+            "${SECRET[out_host]}" "${SECRET[out_port]}" "$([[ ${SECRET[out_port]} == 465 ]] && echo true || echo false)" "$x" "$REPLY"
+    fi
+    printf '{"@type":"update","object":"MtaOutboundStrategy","value":{"route":{"match":{"0":{"if":"is_local_domain(rcpt_domain)","then":"%s"}},"else":"%s"}}}\n' "'local'" "$out"
+}
+
+mail_recover() { # первая настройка или утерянный пароль: запуск в особом режиме, где вход задаёт ws
+    local pass env=$PREFIX/run/ws-mail.env
+    pass=$(rand_hex 16)
+    MAIL_RECOVERY=yes
+    ( umask 077; printf 'STALWART_RECOVERY_MODE=1\nSTALWART_RECOVERY_ADMIN=admin:%s\nSTALWART_RECOVERY_MODE_BIND=%s\nSTALWART_RECOVERY_MODE_PORT=%s\n' \
+        "$pass" "${MAIL_HTTP%:*}" "${MAIL_HTTP#*:}" > "$env" )
+    mail_restart
+    MAIL_USER=admin MAIL_PASS=$pass
+}
+
+mail_deploy() {
+    local h=${SRV[mail]} text sum
+    [[ $h != none ]] || return 0
+    head_ "Почтовый сервер"
+    if [[ -z $(user_home stalwart) ]]; then
+        run_cmd "пользователь stalwart" useradd --system --user-group --no-create-home --home-dir "$MAIL_DATA" --shell /usr/sbin/nologin stalwart
+    fi
+    run_cmd "каталог настроек почты" install -d -m 750 -o root -g stalwart "$PREFIX$MAIL_ETC" "$PREFIX$MAIL_ETC/tls"
+    run_cmd "каталог почты" install -d -m 700 -o stalwart -g stalwart "$PREFIX$MAIL_DATA"
+    mail_current
+    if [[ -z $REPLY || ! -x $PREFIX$MAIL_DIR/$REPLY/stalwart ]]; then mail_install "$MAIL_VER"; mail_use "$MAIL_VER"; MAIL_RESTART=yes; fi
+    if [[ -e $PREFIX/run/ws-mail.env ]]; then rm -f -- "$PREFIX/run/ws-mail.env"; MAIL_RESTART=yes; fi
+    if mail_cert && [[ $MAIL_RESTART == no ]] && svc_active "$MAIL_UNIT"; then run_cmd "новый сертификат почты" systemctl reload "$MAIL_UNIT"; fi
+    run_cmd "автозапуск почты" systemctl enable "$MAIL_UNIT"
+    secret_load mail
+    [[ -n ${SECRET[admin_password]:-} ]] || secret_set mail admin_password "$(rand_hex 20)"
+    text=$(mail_config)
+    sum_of <<<"$text"; sum=$REPLY
+    secret_load mail
+    if [[ ${SECRET[plan]:-} == "$sum" ]]; then
+        if [[ $MAIL_RESTART == yes ]] || ! svc_active "$MAIL_UNIT"; then mail_restart; fi
+        if mail_login; then mail_ports; return 0; fi
+    fi
+    # Без настроек сервер открыл бы все порты по умолчанию, поэтому сначала особый режим
+    if [[ -z ${SECRET[admin]:-} ]]; then mail_recover
+    else
+        if [[ $MAIL_RESTART == yes ]] || ! svc_active "$MAIL_UNIT"; then mail_restart; fi
+        mail_login || mail_recover
+    fi
+    mail_do "настройка почтового сервера" "$text"
+    rm -f -- "$PREFIX/run/ws-mail.env"
+    mail_restart; MAIL_RECOVERY=no
+    secret_set mail admin "ws-admin@$h" plan "$sum"
+    mail_login || die "почтовый сервер настроен, но не принимает вход ws. Повторите: ws deploy"
+    mail_ports
+}
+
+mail_ports() { # слушает ли сервер то, что должен
+    local p i bad=""
+    if command -v ss >/dev/null; then
+        for (( i = 0; i < 5; i++ )); do
+            bad=""
+            for p in $MAIL_PORTS; do port_holder "$p"; [[ $REPLY == stalwart ]] || bad+=" $p"; done
+            [[ -n $bad ]] || break
+            sleep 1
+        done
+    fi
+    if [[ -z $bad ]]; then say "Почтовый сервер работает."
+    else warn "почтовый сервер запущен, но не открыл порты:$bad. Причина: journalctl -u ws-mail -n 50"; fi
+}
+
+mail_abort() { # из on_exit
+    local rc=0
+    [[ -z $MAIL_TMP ]] || rm -f -- "$MAIL_TMP"
+    if [[ $MAIL_BK_ON == yes ]]; then mail_bk_target off || rc=1; rm -rf -- "${PREFIX:-}${MAIL_DATA:?}/ws-backup"; fi
+    [[ $MAIL_RECOVERY == no ]] || rm -f -- "$PREFIX/run/ws-mail.env"
+    if [[ $MAIL_SWAPPED == yes ]]; then mail_data_undo || rc=1
+    elif [[ $MAIL_RECOVERY == yes ]]; then
+        # Ненастроенный сервер работать не должен
+        systemctl stop "$MAIL_UNIT" >/dev/null 2>&1 || rc=1
+        warn "настройка почтового сервера не закончена, он остановлен. Повторить: ws deploy"
+    fi
+    return "$rc"
+}
+
+# --- копии ---
+
+mail_backup_dir() { REPLY=$PREFIX/var/backups/ws/mail; }
+
+mail_bk_target() { # Stalwart пишет копии, только пока включено место для них
+    local t='{"@type":"Disabled"}'
+    [[ $1 == off ]] || t="{\"@type\":\"FileSystem\",\"path\":\"$MAIL_DATA/ws-backup\"}"
+    MAIL_TMP=$(mktemp)
+    printf '{"@type":"update","object":"DataRetention","value":{"backupTarget":%s}}\n' "$t" > "$MAIL_TMP"
+    try_cmd "место для копии почты" mail_cli apply --file "$MAIL_TMP" || return 1
+    rm -f -- "$MAIL_TMP"; MAIL_TMP=""
+    MAIL_BK_ON=no; [[ $1 == off ]] || MAIL_BK_ON=yes
+}
+
+mail_backup() { # mail_backup "" | -auto | -before -> REPLY=файл
+    local dir work=$PREFIX$MAIL_DATA/ws-backup stamp file i out src="" id was=" "
+    mail_backup_dir; dir=$REPLY
+    mkdir -p "$dir"; chmod 700 "$dir"
+    mail_login || die "почтовый сервер не отвечает, копия почты не сделана. Проверить: ws doctor"
+    rm -rf -- "${work:?}"
+    backup_space "$dir" 0 "$PREFIX$MAIL_DATA" "$PREFIX$MAIL_DATA"
+    run_cmd "место для копии почты" install -d -m 700 -o stalwart -g stalwart "$work"
+    mail_bk_target on || die "копия почты не удалась, подробности: $LOG_DIR/deploy.log"
+    # Прошлый сбой Stalwart помнит: его запись не должна сойти за новую
+    out=$(mail_rows Task id @type) || die "почтовый сервер не отдал список заданий, копия не сделана"
+    while read -r id i; do
+        [[ $i == StoreMaintenance ]] || continue
+        try_cmd "запись о прошлом сбое копии" mail_cli delete Task --ids "$id" || true
+        was+="$id "
+    done <<<"$out"
+    run_cmd "копия почты" mail_cli create Task/StoreMaintenance --json '{"maintenanceType":"backup"}'
+    for (( i = 0; i < ${WS_MAIL_BACKUP_WAIT:-7200}; i++ )); do
+        sleep 0.5
+        out=$(mail_cli query Task --json 2>/dev/null) || continue
+        for id in $was; do out=$(grep -vF "\"id\":\"$id\"" <<<"$out") || out=""; done
+        out=$(grep '"StoreMaintenance"' <<<"$out") || { src=$(compgen -G "$work/backup-*/manifest.json" | tail -1) || src=""; break; }
+        [[ $out != *'"Failed"'* ]] || die "копия почты не удалась: $(grep -o '"failureReason":"[^"]*"' <<<"$out" | head -1)"
+    done
+    [[ -n $src ]] || die "копия почты не удалась: Stalwart её не создал"
+    mail_bk_target off || warn "не удалось выключить место для копий в Stalwart"
+    printf -v stamp '%(%Y%m%d-%H%M%S)T'
+    file=$dir/mail-$stamp${1:-}.tar
+    BK_STAGE=$(mktemp -d "$dir/.new.XXXXXX")
+    mail_current
+    printf 'version = %s\nhost = %s\nstalwart = %s\n' "$WS_VERSION" "${SRV[mail]}" "$REPLY" > "$BK_STAGE/info"
+    cat "$ETC_DIR/secrets/mail" > "$BK_STAGE/secrets"
+    mv -T -- "${src%/*}" "$BK_STAGE/data"
+    BK_PART=$file.part
+    ( umask 077; : > "$BK_PART" )
+    # Внутри уже сжатые файлы
+    run_cmd "архив почты" tar -cf "$file.part" --numeric-owner -C "$BK_STAGE" info secrets data
+    rm -rf -- "${BK_STAGE:?}" "${work:?}"; BK_STAGE=""
+    sha256sum < "$file.part" | cut -d' ' -f1 > "$file.sha256"
+    mv -f -- "$file.part" "$file"; BK_PART=""
+    log_event "копия $file"
+    REPLY=$file
+}
+
+mail_backup_rotate() { # сколько автоматических копий оставить
+    local f
+    local -a all=()
+    mail_backup_dir
+    for f in "$REPLY"/mail-*-auto.tar; do [[ ! -f $f ]] || all+=("$f"); done
+    while (( ${#all[@]} > $1 )); do
+        rm -f -- "${all[0]:?}" "${all[0]:?}.sha256"
+        all=("${all[@]:1}")
+    done
+}
+
+mail_data_old() { REPLY=$PREFIX$MAIL_DATA.ws-old; }
+mail_data_undo() { # вернуть почту, какой она была до обновления или восстановления
+    local old
+    mail_data_old; old=$REPLY
+    MAIL_SWAPPED=no
+    rm -rf -- "$PREFIX${MAIL_DATA:?}.ws-new"
+    [[ -d $old ]] || return 0
+    warn "возвращаю прежнюю почту"
+    systemctl stop "$MAIL_UNIT" >/dev/null 2>&1 || true
+    rm -rf -- "${PREFIX}${MAIL_DATA:?}"
+    mv -T -- "$old" "$PREFIX$MAIL_DATA" || return 1
+    systemctl start "$MAIL_UNIT" >/dev/null 2>&1 || return 1
+}
+
+mail_restore() {
+    local file=$1 old got line work=$PREFIX$MAIL_DATA.ws-new
+    local -a kv=()
+    [[ ${SRV[mail]} != none ]] || die "сначала установите почтовый сервер: ws mail setup ИМЯ"
+    [[ -f $file ]] || die "нет файла $file"
+    if [[ -f $file.sha256 ]]; then
+        got=$(sha256sum < "$file")
+        [[ ${got%% *} == "$(cat -- "$file.sha256")" ]] || die "копия повреждена: контрольная сумма не совпала"
+    fi
+    got=$(tar -tf "$file" 2>/dev/null) || die "это не копия почты ws"
+    [[ $got == *data/manifest.json* && $got == *info* ]] || die "это не копия почты ws"
+    warn "Все ящики, домены и письма будут заменены содержимым копии. Нынешние сначала сохраню"
+    if [[ $ASSUME_YES == no ]]; then
+        read_line "Для подтверждения введите имя почтового сервера (${SRV[mail]}): "
+        [[ $REPLY == "${SRV[mail]}" ]] || { say "Отменено, ничего не изменено."; return 0; }
+    fi
+    take_lock
+    mail_backup -before; say "Нынешняя почта сохранена: ${REPLY#"$PREFIX"}"
+    backup_space "$PREFIX/var/lib" "$(( $(du -m -- "$file" | cut -f1) * 3 ))"
+    mail_data_old; old=$REPLY
+    rm -rf -- "${old:?}" "${work:?}"
+    run_cmd "остановка почтового сервера" systemctl stop "$MAIL_UNIT"
+    MAIL_SWAPPED=yes
+    mv -T -- "$PREFIX$MAIL_DATA" "$old"
+    run_cmd "каталог почты" install -d -m 700 -o stalwart -g stalwart "$PREFIX$MAIL_DATA" "$work"
+    # Распаковка рядом, а не внутри: Stalwart загружает копию только в пустой каталог.
+    # Копия могла прийти с другого сервера: распаковка не от root
+    run_cmd "распаковка копии" mail_untar "$file" "$work"
+    [[ -d $work/data && ! -L $work/data ]] || die "это не копия почты ws"
+    run_cmd "загрузка почты из копии" runuser -u stalwart -- "$PREFIX$MAIL_DIR/current/stalwart" "--config=$MAIL_ETC/config.json" --restore-backup "$MAIL_DATA.ws-new/data"
+    rm -rf -- "${work:?}"
+    # Внешний SMTP для исходящих писем тоже из копии, если здесь он не задан
+    secret_load mail
+    if [[ -z ${SECRET[out_host]:-} ]]; then
+        while IFS= read -r line; do
+            if [[ $line =~ ^(out_host|out_port|out_user|out_password)\ =\ ([[:print:]]+)$ ]]; then kv+=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"); fi
+        done < <(tar -xOf "$file" secrets)
+        (( ${#kv[@]} != 8 )) || secret_set mail "${kv[@]}"
+    fi
+    # Вход и имя сервера в копии могут быть другими: настроить заново
+    secret_set mail plan ""
+    MAIL_RESTART=yes
+    mail_deploy
+    MAIL_SWAPPED=no
+    rm -rf -- "${old:?}"
+    log_event "почта восстановлена из ${file##*/}"
+    say "Почта восстановлена."
+}
+mail_untar() { ( cd / && runuser -u stalwart -- tar -xf - -C "$2" --no-same-owner info data < "$1" ); }
+
+# --- обновление ---
+
+mail_latest() { # последний выпуск проверенной ветки -> REPLY
+    local json
+    json=$(curl -fsSL --retry 3 --proto '=https' -m 60 "https://api.github.com/repos/stalwartlabs/stalwart/releases?per_page=30") || return 1
+    REPLY=$(grep -oE "\"tag_name\": *\"v${MAIL_BRANCH//./\\.}\\.[0-9]+\"" <<<"$json" | grep -oE "${MAIL_BRANCH//./\\.}\\.[0-9]+" | sort -V | tail -1) || return 1
+    [[ -n $REPLY ]]
+}
+
+mail_update() {
+    local cur new old x
+    mail_current; cur=$REPLY
+    mail_latest || die "не удалось узнать последнюю версию Stalwart"
+    new=$REPLY
+    if [[ $cur == "$new" || $(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -1) == "$cur" ]]; then say "Stalwart $cur, свежая"; return 0; fi
+    mail_install "$new"
+    mail_backup -before; say "Копия почты: ${REPLY#"$PREFIX"}"
+    mail_data_old; old=$REPLY
+    rm -rf -- "${old:?}"
+    backup_space "$PREFIX/var/lib" 0 "$PREFIX$MAIL_DATA"
+    run_cmd "остановка почтового сервера" systemctl stop "$MAIL_UNIT"
+    # Новая версия может изменить формат данных: возвращаться нужно вместе с ними
+    if ! try_cmd "копия данных почты" cp -a "$PREFIX$MAIL_DATA" "$old"; then
+        rm -rf -- "${old:?}"; systemctl start "$MAIL_UNIT" >/dev/null 2>&1 || true
+        die "не удалось скопировать данные почты, версия осталась прежней"
+    fi
+    mail_use "$new"
+    if try_cmd "запуск Stalwart $new" systemctl start "$MAIL_UNIT" && mail_wait && mail_login; then
+        rm -rf -- "${old:?}"
+        for x in "$PREFIX$MAIL_DIR"/[0-9]*; do
+            [[ ! -d $x || ${x##*/} == "$new" || ${x##*/} == "$cur" ]] || rm -rf -- "${x:?}"
+        done
+        log_event "Stalwart обновлён: $cur -> $new"
+        say "Stalwart обновлён: $cur -> $new"
+        return 0
+    fi
+    mail_use "$cur"
+    mail_data_undo || die "прежняя версия почтового сервера не запустилась: journalctl -u ws-mail -n 50"
+    die "Stalwart $new не заработал, возвращена версия $cur"
 }
 
 # ===== src/deploy/nginx.sh =====
@@ -4034,13 +4792,16 @@ packages_missing() { # -> MISSING
     [[ ${SRV[firewall]} != ufw ]] || need+=(ufw)
     # Правила nftables действуют и вместе с ufw
     [[ ${SRV[fail2ban]} == none ]] || need+=(fail2ban nftables python3-systemd)
+    [[ ${SRV[mail]} == none ]] || need+=(xz-utils python3 bind9-dnsutils iproute2)
+    if any_site mail relay || any_site mail local; then need+=(msmtp); fi
+    for v in "${!SITES[@]}"; do [[ ${SITE[$v/profile]} != roundcube || ${SITE[$v/php]} == none ]] || need+=("php${SITE[$v/php]}-sqlite3"); done
     for v in ${SRV[php]//,/ }; do
         [[ $v != none ]] || continue
         need+=("php$v-fpm" "php$v-cli")
         for e in $PHP_EXT $(! has_item "${SRV[db]}" postgresql || echo pgsql); do need+=("php$v-$e"); done
     done
     pkgs_installed "${need[@]}"
-    for p in "${need[@]}"; do [[ $REPLY == *" $p "* ]] || MISSING+=("$p"); done
+    for p in "${need[@]}"; do [[ "$REPLY ${MISSING[*]:-} " == *" $p "* ]] || MISSING+=("$p"); done
 }
 
 sury_configured() { grep -rqs 'packages\.sury\.org/php' "$PREFIX/etc/apt/sources.list" "$PREFIX/etc/apt/sources.list.d"; }
@@ -4097,6 +4858,90 @@ packages_deploy() {
     done
     run_cmd "установка пакетов" "${APT[@]}" install "${MISSING[@]}"
     say "Установлено: ${MISSING[*]}"
+}
+
+# ===== src/deploy/relay.sh =====
+# Письма, которые сайты отправляют функцией mail() в PHP: через внешний SMTP или ящик на этом сервере.
+#
+# Параметры лежат в /etc/ws/secrets/<домен>, копия для msmtp - в /etc/ws-mail/<домен>.conf.
+# Её читает пользователь сайта: взломанный сайт узнает пароль только своего ящика.
+
+RELAY_CMD=/usr/local/lib/ws/ws-sendmail
+
+relay_cmd() { # что PHP запускает для отправки -> REPLY
+    secret_load "$1"
+    REPLY="$RELAY_CMD $1 ${SECRET[mail_limit]:-100}"
+}
+
+relay_script() {
+    put <<'CONF'
+#!/bin/sh
+# Создано ws: письма PHP уходят через SMTP. ws-sendmail ДОМЕН ПИСЕМ_В_ЧАС
+d=$1 limit=$2 dir=/var/www/$1
+n=$dir/tmp/.ws-mail-$(date +%Y%m%d%H)
+umask 077
+exec 9>>"$n" || exit 75
+flock -w 10 9 || exit 75
+if [ "$(stat -c %s "$n")" -ge "$limit" ]; then
+    echo "$(date '+%b %d %H:%M:%S') ws: больше $limit писем за час, письмо не отправлено" >> "$dir/logs/mail.log"
+    exit 75
+fi
+printf . >&9
+exec 9>&-
+find "$dir/tmp" -maxdepth 1 -name '.ws-mail-*' ! -name "${n##*/}" -delete
+exec /usr/bin/msmtp -C "/etc/ws-mail/$d.conf" -a default -t
+CONF
+}
+
+relay_text() { # вызывать после secret_load
+    local d=$1 port=${SECRET[mail_port]} start=on check=on
+    [[ $port != 465 ]] || start=off
+    # У своего сервера адрес 127.0.0.1, имя в сертификате с ним не совпадёт
+    [[ ${SECRET[mail_host]} != 127.0.0.1 ]] || check=off
+    put <<CONF
+# Создано ws.
+defaults
+auth on
+tls on
+tls_starttls $start
+tls_certcheck $check
+timeout 30
+logfile /var/www/$d/logs/mail.log
+
+account default
+host ${SECRET[mail_host]}
+port $port
+domain $d
+from ${SECRET[mail_from]}
+set_from_header on
+user "${SECRET[mail_user]}"
+password "${SECRET[mail_password]}"
+CONF
+}
+
+relay_write() { # из configs_write
+    local d f dir=$PREFIX/etc/ws-mail text u
+    if any_site mail relay || any_site mail local; then
+        [[ $DRY_RUN == yes ]] || run_cmd "каталог отправки писем" install -d -m 755 "$PREFIX${RELAY_CMD%/*}" "$dir"
+        text=$(relay_script)
+        gen_file "$RELAY_CMD" 755 "$text"
+    fi
+    gen_cleanup "$RELAY_CMD"
+    [[ $DRY_RUN == no ]] || return 0
+    for f in "$dir"/*.conf; do
+        d=${f##*/}; d=${d%.conf}
+        [[ ! -f $f || ${SITE[$d/mail]:-none} != none ]] || rm -f -- "$f"
+    done
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/mail]} != none && ${SITE[$d/enabled]} == yes ]] || continue
+        secret_load "$d"
+        u=${SITE[$d/user]}
+        f=$(mktemp "$dir/.ws.XXXXXX")
+        text=$(relay_text "$d"); printf '%s\n' "$text" > "$f"
+        # msmtp не берёт пароль из файла, который принадлежит другому или открыт группе
+        chmod 600 "$f"; run_cmd "владелец настроек отправки $d" chown "$u:$u" "$f"
+        mv -f -- "$f" "$dir/$d.conf"
+    done
 }
 
 # ===== src/deploy/sftp.sh =====
@@ -4260,6 +5105,7 @@ php_value[session.save_path] = $dir/tmp
 php_value[session.gc_probability] = 1
 php_value[session.gc_divisor] = 1000
 CONF
+    if [[ ${SITE[$d/mail]} != none ]]; then relay_cmd "$d"; printf 'php_admin_value[sendmail_path] = "%s"\n' "$REPLY"; fi
     [[ ! -f $custom ]] || cat -- "$custom"
 }
 
@@ -4772,7 +5618,7 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws site adopt ДОМЕН --profile ТИП --from КАТАЛОГ [--from-db БАЗА]
                               перенести под управление ws сайт, созданный вручную
   ws site purge ДОМЕН         сделать копию и удалить сайт полностью: файлы, базу, пользователя
-  ws backup create all|ДОМЕН  копия сайта: файлы, база, настройки
+  ws backup create all|mail|ДОМЕН  копия сайтов (файлы, база, настройки) или почты
   ws backup list [ДОМЕН]
   ws backup check ФАЙЛ        цела ли копия и загружается ли её база
   ws restore ФАЙЛ [--as ДОМЕН]  вернуть сайт из копии, в том числе на новом сервере
@@ -4783,6 +5629,7 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws app update               свежие выпуски Node.js, приложения перезапускаются
   ws ssl status               сертификаты и сроки
   ws ssl issue ДОМЕН [--skip-dns-check]
+  ws mail                     почта: сервер, ящики, DNS, письма с сайтов (справка: ws mail help)
   ws db password ДОМЕН        новый пароль базы
   ws sftp password ДОМЕН      новый пароль SFTP
   ws server show              компоненты сервера
@@ -4791,6 +5638,8 @@ ws $WS_VERSION - настройка веб-сервера без панели у
                 [--firewall ufw|none]   файрвол: открыты только SSH, 80 и 443
                 [--fail2ban ssh|all|none]   блокировать подбор паролей: SSH или ещё и вход на сайты
                 [--swap auto|2G|none]   файл подкачки
+                [--mail none]   остановить почтовый сервер (включить: ws mail setup)
+                [--mail-spam yes|no]    фильтр спама
   ws profiles                 типы сайтов и требования
   ws info                     сведения о сервере: ОС, процессор, память, диски, сеть, программы
   ws check                    проверка системы, ничего не меняет
@@ -4961,9 +5810,12 @@ site_access() {
         say "Вход на закрытый сайт: ws / ${SECRET[http_password]:-ещё не создан}"
     fi
     if [[ -n ${SECRET[cms_password]:-} && ${SECRET[cms_state]:-} == done ]]; then
-        cms_admin "$d"
-        say "Админка: $scheme://$d/$REPLY"
-        say "        ${SECRET[cms_user]} / ${SECRET[cms_password]} (если не меняли после установки)"
+        if [[ ${SITE[$d/profile]} == roundcube ]]; then say "Веб-почта: вход адресом и паролем ящика. Ящики: ws mail box list"
+        else
+            cms_admin "$d"
+            say "Админка: $scheme://$d/$REPLY"
+            say "        ${SECRET[cms_user]} / ${SECRET[cms_password]} (если не меняли после установки)"
+        fi
     fi
     if [[ ${SITE[$d/db]} != none ]]; then
         say "База:   ${SITE[$d/db_name]}, сервер localhost"
@@ -5045,7 +5897,7 @@ cmd_server() {
             (( $# )) || die "укажите, что изменить"
             while (( $# )); do
                 case $1 in
-                    --web|--db|--php|--node|--email|--backup|--firewall|--fail2ban|--swap) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
+                    --web|--db|--php|--node|--email|--backup|--firewall|--fail2ban|--swap|--mail|--mail-spam) need_arg "$@"; key=${1#--}; SRV[${key//-/_}]=$2; [[ $1 != --mail || $2 != none ]] || mail_stop; shift 2 ;;
                     *) die "неизвестный параметр: $1" ;;
                 esac
             done
@@ -5307,6 +6159,9 @@ doc_backups() {
         age=$(( (now - $(stat -c %Y -- "$new")) / 86400 ))
         (( age <= 7 )) || doc_warn "$d: последней копии $age дн." "ws backup create $d"
     done
+    [[ ${SRV[mail]} != none ]] || return 0
+    mail_backup_dir
+    if [[ -z $(find "$REPLY" -name 'mail-*.tar' -mtime -8 -print -quit 2>/dev/null) ]]; then doc_warn "почта: нет копии за последнюю неделю" "ws backup create mail"; fi
 }
 
 doc_exposed() { # базы не должны быть видны из интернета
@@ -5338,6 +6193,48 @@ doc_guard() { # подкачка и защита от подбора парол�
     if (( ${total:-0} > 0 && total < 3900 )); then doc_warn "нет подкачки: при нехватке памяти ядро остановит базу или PHP" "ws server set --swap auto"; fi
 }
 
+doc_mail() {
+    local d x port n
+    [[ ${SRV[mail]} != none ]] || return 0
+    head_ "Почта"
+    doc_service "$MAIL_UNIT" "почтовый сервер"
+    svc_active "$MAIL_UNIT" || return 0
+    if ! mail_login; then doc_bad "почтовый сервер не принимает вход ws" "ws deploy"; return 0; fi
+    for port in $MAIL_PORTS; do
+        port_holder "$port"
+        [[ $REPLY == stalwart ]] || doc_bad "порт почты $port не слушает почтовый сервер" "systemctl restart ws-mail, причина: journalctl -u ws-mail -n 50"
+    done
+    ssl_select "${SRV[mail]}"
+    if [[ $CERT_KIND == le ]]; then
+        x=$(openssl s_client -connect 127.0.0.1:993 -servername "${SRV[mail]}" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || x=""
+        [[ -n $x && $x == "$(openssl x509 -in "$PREFIX$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null)" ]] \
+            || doc_bad "почта отдаёт не тот сертификат, что сайт ${SRV[mail]}" "ws deploy, затем systemctl reload ws-mail"
+    fi
+    x=$(dns_ips "${SRV[mail]}" | grep -v : | head -1) || x=""
+    if [[ -n $x ]]; then
+        x=$(dig +short +time=3 +tries=2 -x "$x" 2>/dev/null | head -1) || x=""
+        [[ ${x%.} == "${SRV[mail]}" ]] || doc_warn "обратная запись (PTR) адреса сервера: ${x:-нет}, а должна быть ${SRV[mail]}" "задаётся в панели хостера VPS"
+    fi
+    mail_load
+    for d in $(sorted_keys MAIL_DOM); do
+        if [[ $d == "${SRV[mail]}" ]] && ! printf '%s\n' "${!MAIL_BOX[@]}" | grep -q "@${d//./\\.}\$"; then continue; fi
+        mail_dns "$d" quiet
+        if (( DNS_BAD )); then doc_warn "$d: не хватает записей DNS для почты: $DNS_BAD" "ws mail dns $d"; else doc_ok "$d: записи DNS на месте"; fi
+    done
+    x=$(mail_rows QueuedMessage id) || x=""
+    n=$(grep -c . <<<"$x") || n=0
+    (( n < 50 )) || doc_warn "в очереди $n писем: они не уходят или их слишком много" "ws mail status, ws mail check"
+    mail_current; d=$REPLY
+    if mail_latest 2>/dev/null && [[ $REPLY != "$d" ]]; then doc_warn "Stalwart $d: вышла $REPLY" "ws mail update"; fi
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/profile]} == roundcube ]] || continue
+        port=$(webmail_version "$PREFIX/var/www/$d/private/roundcube")
+        x=$(curl -fsSL --proto '=https' -m 30 "https://api.github.com/repos/roundcube/roundcubemail/releases?per_page=50" 2>/dev/null \
+            | grep -oE '"tag_name": *"1\.7\.[0-9]+"' | grep -oE '1\.7\.[0-9]+' | sort -V | tail -1) || x=""
+        [[ -z $x || -z $port || $x == "$port" ]] || doc_warn "Roundcube $port: вышла $x, в новых версиях закрывают уязвимости" "ws mail update"
+    done
+}
+
 cmd_doctor() {
     local d
     state_load
@@ -5351,6 +6248,7 @@ cmd_doctor() {
     for d in "${SITE_LIST[@]}"; do
         if [[ ${SITE[$d/enabled]} == yes ]]; then doc_site "$d"; else say "  -    $d: отключён"; fi
     done
+    doc_mail
     head_ "Версии и обновления"
     doc_versions; doc_updates
     head_ "Ресурсы и копии"
@@ -5501,6 +6399,695 @@ cmd_info() {
     note "Сайты, сертификаты и копии проверяет ws doctor"
 }
 
+# ===== src/cmd/mail.sh =====
+# ws mail: домены, ящики, псевдонимы, DNS, отправка писем.
+
+mail_usage() {
+    cat <<'TXT'
+Почтовый сервер
+  ws mail check [ИМЯ]           можно ли отправлять почту с этого сервера, ничего не меняет
+  ws mail setup ИМЯ [--no-webmail] [--no-spam]
+                                установить: Stalwart и веб-почта Roundcube. ИМЯ - например, mail.example.com
+  ws mail status                состояние, очередь писем
+  ws mail update                свежие выпуски Stalwart и Roundcube
+  ws mail restore ФАЙЛ          вернуть всю почту из копии (копия: ws backup create mail)
+
+Домены и ящики
+  ws mail domain list
+  ws mail domain add|remove ДОМЕН
+  ws mail dns ДОМЕН             какие записи DNS нужны и какие уже видны
+  ws mail box list [ДОМЕН]
+  ws mail box add АДРЕС [--quota 2G] [--name "Имя"] [--random]
+  ws mail box password АДРЕС [--random]
+  ws mail box quota АДРЕС 5G|none
+  ws mail box remove АДРЕС      удалить ящик вместе с письмами
+  ws mail alias list
+  ws mail alias add АДРЕС КУДА [КУДА...]    второй адрес ящика или пересылка на другие адреса
+  ws mail alias remove АДРЕС
+
+Доставка
+  ws mail out --host SMTP --port 587 --user ЛОГИН    вся почта сервера уходит через внешний SMTP
+  ws mail out direct            отправлять самому, без посредника
+
+Письма с сайтов (функция mail() в PHP), почтовый сервер для этого не обязателен
+  ws mail relay ДОМЕН --host SMTP --port 465 --user ЛОГИН [--from АДРЕС] [--limit ПИСЕМ_В_ЧАС]
+  ws mail relay ДОМЕН --local [--from АДРЕС] [--limit N]    через ящик на этом сервере
+  ws mail relay ДОМЕН --off
+  ws mail test ДОМЕН КОМУ       отправить пробное письмо от имени сайта
+
+Пароли запрашиваются; без терминала читается одна строка из stdin.
+TXT
+}
+
+norm_addr() { # адрес почты -> REPLY, ADDR_NAME, ADDR_DOMAIN
+    local a=${1,,}
+    [[ $a =~ ^([a-z0-9]([a-z0-9._+-]{0,62}[a-z0-9])?)@([^@]+)$ && $a != *..* ]] || { err "недопустимый адрес: $1"; return 1; }
+    ADDR_NAME=${BASH_REMATCH[1]}
+    norm_domain "${BASH_REMATCH[3]}" || return 1
+    ADDR_DOMAIN=$REPLY REPLY=$ADDR_NAME@$REPLY
+}
+
+mail_ready() { # сервер установлен и отвечает
+    on_server
+    [[ ${SRV[mail]} != none ]] || die "почтового сервера нет. Установить: ws mail setup ИМЯ"
+    svc_active "$MAIL_UNIT" || die "почтовый сервер не запущен. Исправить: ws deploy, причина: journalctl -u ws-mail -n 50"
+    mail_login || die "почтовый сервер не принимает вход ws. Исправить: ws deploy"
+}
+
+declare -A MAIL_DOM=() MAIL_DOM_NAME=() MAIL_BOX=() MAIL_QUOTA=() MAIL_USED=() MAIL_ALIAS=() MAIL_LIST=() MAIL_TO=()
+mail_load() { # всё, что есть на сервере
+    local rows id a q u x
+    MAIL_DOM=() MAIL_DOM_NAME=() MAIL_BOX=() MAIL_QUOTA=() MAIL_USED=() MAIL_ALIAS=() MAIL_LIST=() MAIL_TO=()
+    rows=$(mail_rows Domain id name) || die "почтовый сервер не отдал список доменов"
+    while IFS=$'\t' read -r id a; do [[ -z $id ]] || MAIL_DOM[$a]=$id MAIL_DOM_NAME[$id]=$a; done <<<"$rows"
+    rows=$(mail_rows Account id emailAddress quotas.maxDiskQuota usedDiskQuota aliases) || die "почтовый сервер не отдал список ящиков"
+    while IFS=$'\t' read -r id a q u x; do
+        # Служебный вход ws - не ящик
+        [[ -n $id && $a != "$MAIL_USER" ]] || continue
+        MAIL_BOX[$a]=$id MAIL_QUOTA[$a]=$q MAIL_USED[$a]=$u
+        for x in ${x//,/ }; do [[ $x == - ]] || MAIL_ALIAS[${x%@*}@${MAIL_DOM_NAME[${x##*@}]:-?}]=$a; done
+    done <<<"$rows"
+    rows=$(mail_rows MailingList id emailAddress recipients) || die "почтовый сервер не отдал список пересылок"
+    while IFS=$'\t' read -r id a x; do [[ -z $id ]] || MAIL_LIST[$a]=$id MAIL_TO[$a]=$x; done <<<"$rows"
+}
+
+sorted_keys() { local -n map=$1; (( ${#map[@]} == 0 )) || printf '%s\n' "${!map[@]}" | sort; }
+
+mail_need_domain() { [[ -n ${MAIL_DOM[$1]:-} ]] || die "домена $1 на почтовом сервере нет. Добавить: ws mail domain add $1"; }
+mail_need_box() { [[ -n ${MAIL_BOX[$1]:-} ]] || die "ящика $1 нет. Список: ws mail box list"; }
+mail_free_addr() { # не занят ли адрес
+    [[ -z ${MAIL_BOX[$1]:-} ]] || die "ящик $1 уже есть"
+    [[ -z ${MAIL_ALIAS[$1]:-} ]] || die "$1 - уже псевдоним ящика ${MAIL_ALIAS[$1]}"
+    [[ -z ${MAIL_LIST[$1]:-} ]] || die "$1 - уже пересылка на ${MAIL_TO[$1]//,/, }"
+}
+
+mail_size() { # 2G, 500M -> REPLY в байтах
+    [[ ${1^^} =~ ^([1-9][0-9]{0,5})([MG])B?$ ]] || { err "размер: например 500M или 5G"; return 1; }
+    REPLY=$(( BASH_REMATCH[1] * 1048576 ))
+    [[ ${BASH_REMATCH[2]} == M ]] || REPLY=$((REPLY * 1024))
+}
+mail_human() { # байты -> REPLY
+    if [[ ! $1 =~ ^[0-9]+$ ]]; then REPLY="без ограничения"
+    elif (( $1 >= 1073741824 && $1 % 1073741824 == 0 )); then REPLY="$(( $1 / 1073741824 )) ГБ"
+    else REPLY="$(( ($1 + 1048575) / 1048576 )) МБ"; fi
+}
+
+mail_password() { # mail_password yes|no(случайный) -> MAIL_NEW, MAIL_SHOW=yes, если его надо показать
+    local again
+    MAIL_NEW="" MAIL_SHOW=no
+    if [[ $1 == no ]]; then
+        ask_secret MAIL_NEW "Пароль ящика (Enter - создать случайный)"
+        if [[ -n $MAIL_NEW ]] && interactive; then
+            ask_secret again "Ещё раз"
+            [[ $again == "$MAIL_NEW" ]] || die "пароли не совпали, ничего не изменено"
+        fi
+    fi
+    if [[ -z $MAIL_NEW ]]; then MAIL_NEW=$(rand_hex 10) MAIL_SHOW=yes; fi
+    (( ${#MAIL_NEW} >= 10 )) || die "пароль короче 10 символов"
+}
+
+mail_type_name() { # подтверждение удаления
+    [[ $ASSUME_YES == no ]] || return 0
+    read_line "Для подтверждения введите $1: "
+    [[ $REPLY == "$1" ]] || { say "Отменено, ничего не изменено."; exit 0; }
+}
+
+# --- домены ---
+
+cmd_mail_domain() {
+    local sub=${1:-list} d a x text="" n
+    if [[ $sub == list ]]; then
+        (( $# <= 1 )) || die "лишний параметр: $2"
+        mail_ready; mail_load
+        for d in $(sorted_keys MAIL_DOM); do
+            n=0; for a in "${!MAIL_BOX[@]}"; do [[ $a != *@"$d" ]] || n=$((n + 1)); done
+            if [[ $d == "${SRV[mail]}" && $n == 0 ]]; then continue; fi
+            printf '  %-30s ящиков: %s\n' "$d" "$n"; text=yes
+        done
+        [[ -n $text ]] || say "Почтовых доменов пока нет. Добавить: ws mail domain add example.com"
+        return 0
+    fi
+    [[ $sub == add || $sub == remove ]] && (( $# == 2 )) || die "использование: ws mail domain list|add|remove ДОМЕН"
+    norm_domain "$2" || exit 1
+    d=$REPLY
+    mail_ready; take_lock; mail_load
+    if [[ $sub == add ]]; then
+        [[ -z ${MAIL_DOM[$d]:-} ]] || die "домен $d уже есть. Записи DNS: ws mail dns $d"
+        mail_do "домен $d" "{\"@type\":\"create\",\"object\":\"Domain\",\"value\":{\"d\":{\"name\":\"$d\",\"certificateManagement\":{\"@type\":\"Manual\"},\"dkimManagement\":{\"@type\":\"Automatic\",\"rotateAfter\":315360000000},\"dnsManagement\":{\"@type\":\"Manual\"}}}}"
+        log_event "почтовый домен $d добавлен"
+        say "Домен $d добавлен. Первый ящик: ws mail box add info@$d"
+        mail_load
+        mail_dns "$d"
+        return 0
+    fi
+    mail_need_domain "$d"
+    [[ $d != "${SRV[mail]}" ]] || die "$d - имя самого почтового сервера, удалить его нельзя"
+    for a in "${!MAIL_BOX[@]}"; do [[ $a != *@"$d" ]] || die "в домене есть ящик $a. Сначала удалите ящики: ws mail box remove $a"; done
+    for a in "${!MAIL_ALIAS[@]}"; do [[ $a != *@"$d" ]] || die "адрес $a - псевдоним ящика ${MAIL_ALIAS[$a]}. Сначала: ws mail alias remove $a"; done
+    warn "Письма для $d перестанут приниматься, пересылки и ключи DKIM удалятся"
+    mail_type_name "$d"
+    for a in "${!MAIL_LIST[@]}"; do [[ $a != *@"$d" ]] || run_cmd "удаление пересылки $a" mail_cli delete MailingList --ids "${MAIL_LIST[$a]}"; done
+    x=$(mail_rows DkimSignature id domainId) || die "почтовый сервер не отдал ключи DKIM"
+    while IFS=$'\t' read -r a n; do
+        [[ -z $a || $n != "${MAIL_DOM[$d]}" ]] || run_cmd "удаление ключа DKIM" mail_cli delete DkimSignature --ids "$a"
+    done <<<"$x"
+    run_cmd "удаление домена $d" mail_cli delete Domain --ids "${MAIL_DOM[$d]}"
+    log_event "почтовый домен $d удалён"
+    say "Домен $d удалён. Уберите его записи MX и DKIM из DNS."
+}
+
+# --- DNS ---
+
+mail_dkim() { # строки «имя значение» ключей домена
+    local i out="" got
+    for (( i = 0; i < 20; i++ )); do   # ключи создаются в фоне
+        if out=$(mail_cli get Domain "$1" --json 2>/dev/null); then
+            got=$(python3 -c '
+import json, re, sys
+zone = re.sub(r"\(\s*(.*?)\s*\)", lambda m: m[1], json.load(sys.stdin).get("dnsZoneFile") or "", flags=re.S)
+for m in re.finditer(r"(?m)^(\S+\._domainkey\.\S+?)\.? IN TXT ((?:\"[^\"]*\"\s*)+)", zone):
+    print(m[1], "".join(re.findall(r"\"([^\"]*)\"", m[2])))
+' <<<"$out") || got=""
+            if [[ $(grep -c . <<<"$got") -ge 2 ]]; then printf '%s\n' "$got"; return 0; fi
+        fi
+        sleep "${WS_DKIM_WAIT:-1}"
+    done
+    [[ -z ${got:-} ]] || printf '%s\n' "$got"
+}
+
+dig_txt() { dig +short +time=3 +tries=2 "$1" TXT 2>/dev/null | sed 's/" "//g; s/^"//; s/"$//' || true; }
+
+DNS_BAD=0
+dns_line() { # dns_line ок|нет|другое ТИП ИМЯ ЗНАЧЕНИЕ
+    local c=$C_GRN
+    [[ $1 == ок ]] || { c=$C_YEL; DNS_BAD=$((DNS_BAD + 1)); }
+    printf '  %s%-6s%s %-4s %s\n              %s\n' "$c" "$1" "$C_OFF" "$2" "$3" "$4"
+}
+
+mail_dns() { # mail_dns ДОМЕН [quiet]: quiet - только посчитать в DNS_BAD, чего не хватает
+    if [[ ${2:-} == quiet ]]; then mail_dns_lines "$1" >/dev/null; return 0; fi
+    head_ "Записи DNS для $1"
+    mail_dns_lines "$1"
+    if (( DNS_BAD )); then
+        note "Добавьте их у того, кто обслуживает DNS домена, и повторите: ws mail dns $1. Изменения видны не сразу, иногда через несколько часов"
+        note "Если у домена уже есть запись SPF, её нужно дополнить: двух SPF быть не должно"
+    fi
+    [[ -z $(secret_load mail; printf %s "${SECRET[out_host]:-}") ]] \
+        || warn "письма уходят через внешний SMTP: добавьте в SPF то, что просит его инструкция, например include:..."
+    note "DMARC начинается с p=none (только наблюдать). Когда письма стабильно доходят, смените на p=quarantine"
+}
+
+mail_dns_lines() {
+    local d=$1 h=${SRV[mail]} got want n v s keys
+    DNS_BAD=0
+    got=$(dns_ips "$h" | paste -sd' ') || got=""
+    if [[ -n $got ]]; then dns_line ок A "$h" "$got"; else dns_line нет A "$h" "адрес этого сервера"; fi
+    got=$(dig +short +time=3 +tries=2 "$d" MX 2>/dev/null) || got=""
+    s=нет
+    if grep -Eqi "^[0-9]+ ${h//./\\.}\\.?\$" <<<"$got"; then s=ок; elif [[ -n $got ]]; then s=другое; fi
+    dns_line "$s" MX "$d" "10 $h."
+    got=$(dig_txt "$d" | grep -i '^v=spf1') || got=""
+    s=нет want="v=spf1 mx ~all"
+    if [[ " $got " == *" mx "* || $got == *" +mx "* || $got == *"a:$h"* ]]; then s=ок want=$got; elif [[ -n $got ]]; then s=другое; fi
+    dns_line "$s" TXT "$d" "$want"
+    keys=$(mail_dkim "${MAIL_DOM[$d]}")
+    [[ -n $keys ]] || { warn "ключи DKIM ещё создаются, повторите через минуту: ws mail dns $d"; DNS_BAD=$((DNS_BAD + 1)); }
+    while read -r n v; do
+        [[ -n $n ]] || continue
+        got=$(dig_txt "$n") s=нет
+        if [[ -n ${got//[[:space:]]/} && ${got//[[:space:]]/} == *"${v##*p=}"* ]]; then s=ок; elif [[ -n $got ]]; then s=другое; fi
+        dns_line "$s" TXT "$n" "$v"
+    done <<<"$keys"
+    got=$(dig_txt "_dmarc.$d" | grep -i '^v=DMARC1') || got=""
+    if [[ -n $got ]]; then dns_line ок TXT "_dmarc.$d" "$got"; else dns_line нет TXT "_dmarc.$d" "v=DMARC1; p=none; rua=mailto:postmaster@$d"; fi
+}
+
+# --- ящики ---
+
+mail_box_value() { # mail_box_value ПАРОЛЬ: часть записи с паролем -> REPLY
+    json_str "$1"
+    REPLY="\"credentials\":{\"0\":{\"@type\":\"Password\",\"secret\":$REPLY}}"
+}
+
+mail_aliases_json() { # псевдонимы ящика целиком: Stalwart заменяет их список -> REPLY
+    local a n=0 out=""
+    for a in $(sorted_keys MAIL_ALIAS); do
+        [[ ${MAIL_ALIAS[$a]} == "$1" ]] || continue
+        out+="${out:+,}\"$n\":{\"name\":\"${a%@*}\",\"domainId\":\"${MAIL_DOM[${a##*@}]}\"}"; n=$((n + 1))
+    done
+    REPLY="\"aliases\":{$out}"
+}
+
+mail_box_create() { # mail_box_create АДРЕС ПАРОЛЬ [КВОТА_БАЙТ] [ИМЯ]; после mail_load
+    local a=$1 v x first=yes
+    mail_box_value "$2"; v="\"@type\":\"User\",\"name\":\"${a%@*}\",\"domainId\":\"${MAIL_DOM[${a##*@}]}\",$REPLY"
+    [[ -z ${3:-} ]] || v+=",\"quotas\":{\"maxDiskQuota\":$3}"
+    if [[ -n ${4:-} ]]; then json_str "$4"; v+=",\"description\":$REPLY"; fi
+    # Адреса postmaster и abuse обязательны для почтового домена: получает первый ящик
+    for x in "${!MAIL_BOX[@]}"; do [[ $x != *@"${a##*@}" ]] || first=no; done
+    if [[ $first == yes ]]; then
+        for x in postmaster abuse; do
+            x+=@${a##*@}
+            [[ $x == "$a" || -n ${MAIL_ALIAS[$x]:-}${MAIL_LIST[$x]:-} ]] || MAIL_ALIAS[$x]=$a
+        done
+        mail_aliases_json "$a"; v+=",$REPLY"
+    fi
+    mail_do "ящик $a" "{\"@type\":\"create\",\"object\":\"Account\",\"value\":{\"n\":{$v}}}"
+}
+
+mail_update_box() { mail_do "$1" "{\"@type\":\"update\",\"object\":\"Account\",\"id\":\"${MAIL_BOX[$2]}\",\"value\":{$3}}"; }
+
+mail_how_to() {
+    note "Вход - полный адрес. IMAP: ${SRV[mail]}, порт 993, SSL. SMTP: ${SRV[mail]}, порт 465, SSL"
+    if any_site profile roundcube; then note "Веб-почта: https://${SRV[mail]}/ (там же ящик меняет свой пароль)"; fi
+}
+
+cmd_mail_box() {
+    local sub=${1:-list} a q="" name="" random=no x any=no
+    (( $# == 0 )) || shift
+    if [[ $sub == list ]]; then
+        (( $# <= 1 )) || die "лишний параметр: $2"
+        x=""; if [[ -n ${1:-} ]]; then norm_domain "$1" || exit 1; x=$REPLY; fi
+        mail_ready; mail_load
+        for a in $(sorted_keys MAIL_BOX); do
+            [[ -z $x || $a == *@"$x" ]] || continue
+            any=yes
+            mail_human "${MAIL_USED[$a]}"; q=$REPLY
+            mail_human "${MAIL_QUOTA[$a]}"
+            printf '  %-34s занято %s, предел: %s\n' "$a" "$q" "$REPLY"
+        done
+        [[ $any == yes ]] || say "Ящиков пока нет. Добавить: ws mail box add info@example.com"
+        return 0
+    fi
+    [[ " add password quota remove " == *" $sub "* && -n ${1:-} ]] || die "использование: ws mail box list|add|password|quota|remove АДРЕС"
+    norm_addr "$1" || exit 1
+    a=$REPLY; shift
+    if [[ $sub == quota ]]; then
+        (( $# == 1 )) || die "использование: ws mail box quota АДРЕС 5G|none"
+        q=none; if [[ $1 != none ]]; then mail_size "$1" || exit 1; q=$REPLY; fi
+        shift
+    fi
+    while (( $# )); do
+        case $sub/$1 in
+            add/--quota) need_arg "$@"; mail_size "$2" || exit 1; q=$REPLY; shift 2 ;;
+            add/--name) need_arg "$@"; [[ $2 != *[[:cntrl:]]* ]] || die "--name: управляющие символы"; name=$2; shift 2 ;;
+            add/--random|password/--random) random=yes; shift ;;
+            *) die "неизвестный параметр: $1" ;;
+        esac
+    done
+    mail_ready; mail_load
+    if [[ $sub == add ]]; then mail_need_domain "${a##*@}"; mail_free_addr "$a"; else mail_need_box "$a"; fi
+    case $sub in
+        add)
+            mail_password "$random"; take_lock
+            mail_box_create "$a" "$MAIL_NEW" "$q" "$name"
+            say "Ящик $a создан."
+            [[ $MAIL_SHOW == no ]] || say "Пароль: $MAIL_NEW (сохраните, больше он показан не будет)"
+            mail_how_to ;;
+        password)
+            mail_password "$random"; take_lock
+            mail_box_value "$MAIL_NEW"; mail_update_box "пароль $a" "$a" "$REPLY"
+            say "Пароль $a сменён."
+            [[ $MAIL_SHOW == no ]] || say "Пароль: $MAIL_NEW (сохраните, больше он показан не будет)"
+            for x in "${!SITES[@]}"; do
+                if [[ ${SITE[$x/mail]} == local && $(secret_load "$x"; printf %s "${SECRET[mail_user]:-}") == "$a" ]]; then warn "через этот ящик отправляет письма сайт $x. Обновить его: ws mail relay $x --local --from $a"; fi
+            done ;;
+        quota)
+            take_lock
+            if [[ $q == none ]]; then mail_update_box "предел $a" "$a" '"quotas":{}'; else mail_update_box "предел $a" "$a" "\"quotas\":{\"maxDiskQuota\":$q}"; fi
+            mail_human "$q"; say "$a: предел - $REPLY" ;;
+        remove)
+            for x in "${!SITES[@]}"; do
+                if [[ ${SITE[$x/mail]} == local && $(secret_load "$x"; printf %s "${SECRET[mail_user]:-}") == "$a" ]]; then die "через этот ящик отправляет письма сайт $x. Сначала: ws mail relay $x --off"; fi
+            done
+            mail_human "${MAIL_USED[$a]}"
+            warn "Ящик $a ($REPLY) будет удалён вместе с письмами и псевдонимами. Сначала сохраню копию всей почты"
+            mail_type_name "$a"
+            take_lock
+            mail_backup -before; say "Копия почты: ${REPLY#"$PREFIX"}"
+            run_cmd "удаление ящика $a" mail_cli delete Account --ids "${MAIL_BOX[$a]}"
+            say "Ящик $a удалён." ;;
+    esac
+    [[ $sub == quota ]] || log_event "почта: $sub $a"
+}
+
+cmd_mail_alias() {
+    local sub=${1:-list} a x box="" to="" any=no
+    (( $# == 0 )) || shift
+    if [[ $sub == list ]]; then
+        (( $# == 0 )) || die "лишний параметр: $1"
+        mail_ready; mail_load
+        for a in $(sorted_keys MAIL_ALIAS); do any=yes; printf '  %-34s -> %s\n' "$a" "${MAIL_ALIAS[$a]}"; done
+        for a in $(sorted_keys MAIL_LIST); do any=yes; printf '  %-34s -> %s\n' "$a" "${MAIL_TO[$a]//,/, }"; done
+        [[ $any == yes ]] || say "Псевдонимов и пересылок нет."
+        return 0
+    fi
+    [[ ( $sub == add && $# -ge 2 ) || ( $sub == remove && $# -eq 1 ) ]] || die "использование: ws mail alias add АДРЕС КУДА [КУДА...], ws mail alias remove АДРЕС, ws mail alias list"
+    norm_addr "$1" || exit 1
+    a=$REPLY; shift
+    local -a targets=()
+    for x in "$@"; do norm_addr "$x" || exit 1; [[ $REPLY != "$a" ]] || die "адрес не может вести сам на себя"; targets+=("$REPLY"); done
+    mail_ready; mail_load; take_lock
+    if [[ $sub == remove ]]; then
+        if [[ -n ${MAIL_ALIAS[$a]:-} ]]; then
+            box=${MAIL_ALIAS[$a]}; unset "MAIL_ALIAS[$a]"
+            mail_aliases_json "$box"; mail_update_box "псевдонимы $box" "$box" "$REPLY"
+        elif [[ -n ${MAIL_LIST[$a]:-} ]]; then run_cmd "удаление пересылки $a" mail_cli delete MailingList --ids "${MAIL_LIST[$a]}"
+        else die "псевдонима $a нет. Список: ws mail alias list"; fi
+        say "$a больше не принимает письма."
+    else
+        mail_need_domain "${a##*@}"; mail_free_addr "$a"
+        if (( ${#targets[@]} == 1 )) && [[ -n ${MAIL_BOX[${targets[0]}]:-} ]]; then
+            box=${targets[0]} MAIL_ALIAS[$a]=${targets[0]}
+            mail_aliases_json "$box"; mail_update_box "псевдонимы $box" "$box" "$REPLY"
+            say "$a - второй адрес ящика $box."
+        else
+            for x in "${targets[@]}"; do
+                if [[ -n ${MAIL_DOM[${x##*@}]:-} && -z ${MAIL_BOX[$x]:-}${MAIL_ALIAS[$x]:-}${MAIL_LIST[$x]:-} ]]; then die "адреса $x на этом сервере нет"; fi
+                to+="${to:+,}\"$x\":true"
+            done
+            mail_do "пересылка $a" "{\"@type\":\"create\",\"object\":\"MailingList\",\"value\":{\"n\":{\"name\":\"${a%@*}\",\"domainId\":\"${MAIL_DOM[${a##*@}]}\",\"recipients\":{$to}}}}"
+            say "Письма для $a пересылаются: ${targets[*]}"
+        fi
+    fi
+    log_event "почта: псевдоним $sub $a"
+}
+
+# --- сервер ---
+
+cmd_mail_setup() {
+    local h web=yes spam=yes
+    norm_domain "${1:-}" || die "использование: ws mail setup mail.example.com [--no-webmail] [--no-spam]"
+    h=$REPLY; shift
+    while (( $# )); do
+        case $1 in
+            --no-webmail) web=no ;;
+            --no-spam) spam=no ;;
+            *) die "неизвестный параметр: $1" ;;
+        esac
+        shift
+    done
+    mail_setup "$h" "$web" "$spam"
+    state_finish "почтовый сервер $h"
+    [[ $SANDBOX == yes || $DRY_RUN == yes ]] || mail_next
+}
+
+mail_setup() { # изменить настройки в памяти
+    local h=$1
+    if [[ -z ${SITES[$h]:-} ]]; then
+        [[ $h == *.*.* ]] || die "нужно отдельное имя, например mail.$h: сам домен $h может понадобиться сайту"
+        SITES[$h]=1 TOUCHED[$h]=1
+        set_site "$h" ssl yes; set_site "$h" www no; set_site "$h" sftp no
+        if [[ $2 == yes ]]; then set_site "$h" profile roundcube; set_site "$h" install_cms yes
+        else set_site "$h" profile static; fi
+    else
+        [[ ${SITE[$h/profile]} != roundcube ]] || SITE[$h/enabled]=yes
+        [[ ${SITE[$h/ssl]} == yes ]] || die "у сайта $h выключен SSL. Включить: ws site set $h --ssl"
+        [[ $2 == no || ${SITE[$h/profile]} == roundcube ]] || warn "$h - уже сайт «${PROFILE[${SITE[$h/profile]}/label]}», веб-почту вместо него не ставлю"
+    fi
+    SRV[mail]=$h SRV[mail_spam]=$3
+}
+
+mail_stop() { # веб-почта без почтового сервера не работает; ws mail setup включит её снова
+    local d
+    SRV[mail]=none
+    sorted_sites
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/profile]} != roundcube || ${SITE[$d/enabled]} == no ]] || { SITE[$d/enabled]=no; note "Веб-почта $d тоже отключится"; }
+    done
+}
+
+mail_next() {
+    head_ "Что дальше"
+    say "  1. ws mail domain add example.com      домен, ws покажет записи DNS"
+    say "  2. ws mail box add info@example.com    ящик"
+    say "  3. ws mail check                       примут ли письма другие серверы"
+}
+
+cmd_mail_status() {
+    local n rows id from next
+    mail_ready; mail_load
+    mail_current
+    say "Сервер:  ${SRV[mail]}, Stalwart $REPLY, работает"
+    say "Спам:    фильтр $([[ ${SRV[mail_spam]} == no ]] && echo выключен || echo включён)"
+    say "Ящиков:  ${#MAIL_BOX[@]}, псевдонимов и пересылок: $(( ${#MAIL_ALIAS[@]} + ${#MAIL_LIST[@]} ))"
+    secret_load mail
+    say "Письма уходят: $([[ -n ${SECRET[out_host]:-} ]] && echo "через ${SECRET[out_host]}:${SECRET[out_port]}" || echo "напрямую")"
+    rows=$(mail_rows QueuedMessage id returnPath nextRetry) || rows=""
+    n=$(grep -c . <<<"$rows") || n=0
+    say "Очередь: $n"
+    while IFS=$'\t' read -r id from next; do [[ -z $id ]] || printf '  от %s, следующая попытка %s\n' "$from" "$next"; done < <(head -10 <<<"$rows")
+    note "Журнал: journalctl -u ws-mail"
+}
+
+ip_reverse() { # 1.2.3.4 -> 4.3.2.1
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"; REPLY=$d.$c.$b.$a
+}
+
+mail_port25() { # открыт ли выход на порт 25: многие хостеры его закрывают
+    local h
+    for h in gmail-smtp-in.l.google.com mx.yandex.ru; do
+        if timeout 10 bash -c "exec 3<>/dev/tcp/$h/25 && IFS= read -r -t 8 x <&3 && [[ \$x == 220* ]]" 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
+cmd_mail_check() { # что мешает доставке; ничего не меняет
+    local h=${1:-${SRV[mail]}} ip ptr z got mem n=0
+    (( $# <= 1 )) || die "лишний параметр: $2"
+    [[ $h != none ]] || die "укажите будущее имя сервера: ws mail check mail.example.com"
+    norm_domain "$h" || exit 1; h=$REPLY
+    [[ $SANDBOX == no ]] || die "в песочнице эта команда не работает"
+    head_ "Проверка почты: $h"
+    if command -v dig >/dev/null; then
+        ip=$(dns_ips "$h" | grep -v : | head -1) || ip=""
+        if [[ -z $ip ]]; then
+            doc_bad "у $h нет записи A" "добавьте её в DNS: адрес этого сервера"
+            ip=$(ip -o -4 addr show scope global 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4; exit}') || ip=""
+        else doc_ok "$h ведёт на $ip"; fi
+        if [[ -n $ip ]]; then
+            ptr=$(dig +short +time=3 +tries=2 -x "$ip" 2>/dev/null | head -1) || ptr=""
+            ptr=${ptr%.}
+            if [[ ${ptr,,} == "$h" ]]; then doc_ok "обратная запись (PTR) верна"
+            else doc_bad "обратная запись (PTR) адреса $ip: ${ptr:-нет}, а должна быть $h. Gmail и другие отклонят письма" "задаётся в панели хостера VPS, а не у регистратора домена"; fi
+            ip_reverse "$ip"
+            for z in zen.spamhaus.org bl.spamcop.net b.barracudacentral.org psbl.surriel.com; do
+                got=$(dig +short +time=3 +tries=1 "$REPLY.$z" A 2>/dev/null) || got=""
+                if [[ $got == 127.* && $got != 127.255.* ]]; then doc_bad "адрес $ip в чёрном списке $z" "попросите исключить его на сайте списка или смените адрес у хостера"; n=1; fi
+            done
+            (( n )) || doc_ok "в проверенных чёрных списках адреса нет"
+        fi
+    else doc_warn "записи DNS не проверены: нет программы dig" "apt install bind9-dnsutils"; fi
+    if mail_port25; then doc_ok "исходящий порт 25 открыт"
+    elif [[ -n $(secret_load mail; printf %s "${SECRET[out_host]:-}") ]]; then doc_ok "исходящий порт 25 закрыт, но письма уходят через внешний SMTP"
+    else doc_bad "исходящий порт 25 закрыт: письма на другие серверы не уйдут" "попросите хостера открыть его или отправляйте через внешний SMTP: ws mail out --host ..."; fi
+    if [[ ${SRV[mail]} == none ]]; then
+        for z in $MAIL_PORTS; do
+            port_holder "$z"
+            [[ -z $REPLY ]] || doc_bad "порт $z занят: $REPLY" "прежний почтовый сервер нужно остановить"
+        done
+        mem=$(awk '$1=="MemTotal:"{print int($2/1024)}' "$SYSROOT/proc/meminfo" 2>/dev/null) || mem=0
+        (( ${mem:-0} == 0 || mem >= 1400 )) || doc_warn "памяти $mem МБ: для почты вместе с сайтами лучше от 2 ГБ"
+    fi
+    echo
+    if (( DOC_BAD )); then say "Препятствий: $DOC_BAD"; exit 1; fi
+    say "Препятствий нет."
+}
+
+smtp_opts() { # общие параметры внешнего SMTP -> O_HOST O_PORT O_USER O_FROM O_LIMIT O_MODE
+    O_HOST="" O_PORT=587 O_USER="" O_FROM="" O_LIMIT="" O_MODE=relay
+    while (( $# )); do
+        case $1 in
+            --host) need_arg "$@"; norm_domain "$2" || exit 1; O_HOST=$REPLY; shift 2 ;;
+            --port) need_arg "$@"; O_PORT=$2; shift 2 ;;
+            --user) need_arg "$@"; [[ $2 != *[[:cntrl:]\"]* ]] || die "--user: недопустимые символы"; O_USER=$2; shift 2 ;;
+            --from) need_arg "$@"; norm_addr "$2" || exit 1; O_FROM=$REPLY; shift 2 ;;
+            --limit) need_arg "$@"; [[ $2 =~ ^[1-9][0-9]{0,4}$ ]] || die "--limit: число писем в час"; O_LIMIT=$2; shift 2 ;;
+            --local) O_MODE=local; shift ;;
+            --off) O_MODE=none; shift ;;
+            *) die "неизвестный параметр: $1" ;;
+        esac
+    done
+    [[ $O_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( O_PORT < 65536 )) || die "--port: обычно 465, 587 или 2525"
+}
+
+cmd_mail_out() {
+    local pass
+    if [[ ${1:-} == direct ]]; then
+        (( $# == 1 )) || die "лишний параметр: $2"
+        mail_ready; take_lock
+        secret_set mail out_host "" out_port "" out_user "" out_password ""
+        mail_deploy
+        say "Письма отправляются напрямую. Проверить: ws mail check"
+        return 0
+    fi
+    smtp_opts "$@"
+    [[ -n $O_HOST && -n $O_USER && $O_MODE == relay && -z $O_FROM$O_LIMIT ]] || die "использование: ws mail out --host SMTP --port 587 --user ЛОГИН, ws mail out direct"
+    mail_ready
+    ask_secret pass "Пароль для $O_HOST"
+    [[ -n $pass ]] || die "пароль пустой, ничего не изменено"
+    take_lock
+    secret_set mail out_host "$O_HOST" out_port "$O_PORT" out_user "$O_USER" out_password "$pass"
+    mail_deploy
+    say "Письма уходят через $O_HOST:$O_PORT."
+    note "Добавьте в SPF каждого домена то, что просит инструкция $O_HOST"
+}
+
+cmd_mail_relay() {
+    local d pass old
+    need_site "${1:-}"; d=$DOMAIN; shift
+    (( $# )) || die "использование: ws mail relay $d --host SMTP --port 465 --user ЛОГИН, --local или --off"
+    smtp_opts "$@"
+    [[ $SANDBOX == no ]] || die "в песочнице эта команда не работает"
+    [[ $DRY_RUN == no ]] || die "у этой команды нет пробного запуска"
+    old=${SITE[$d/mail]}
+    TOUCHED[$d]=1
+    if [[ $O_MODE == none ]]; then
+        SITE[$d/mail]=none
+        state_finish "сайт $d не отправляет письма"
+        [[ ! -f $ETC_DIR/secrets/$d ]] || secret_set "$d" mail_host "" mail_user "" mail_password ""
+        return 0
+    fi
+    [[ ${PROFILE[${SITE[$d/profile]}/runtime]} == php ]] || die "$d: команда настраивает функцию mail() в PHP. Приложение отправляет письма само: впишите SMTP в его настройки"
+    O_LIMIT=${O_LIMIT:-100}
+    if [[ $O_MODE == relay ]]; then
+        [[ -n $O_HOST && -n $O_USER ]] || die "укажите --host и --user"
+        if [[ -z $O_FROM ]]; then
+            [[ $O_USER == *@* ]] || die "логин не похож на адрес почты, укажите адрес отправителя: --from noreply@$d"
+            norm_addr "$O_USER" || exit 1; O_FROM=$REPLY
+        fi
+        require_ready
+        ask_secret pass "Пароль для $O_USER"
+        [[ -n $pass ]] || die "пароль пустой, ничего не изменено"
+        take_lock
+        secret_set "$d" mail_host "$O_HOST" mail_port "$O_PORT" mail_user "$O_USER" mail_password "$pass" mail_from "$O_FROM" mail_limit "$O_LIMIT"
+    else
+        [[ -z $O_HOST$O_USER ]] || die "--local: письма идут через этот сервер, --host и --user не нужны"
+        O_FROM=${O_FROM:-noreply@$d}
+        mail_ready; mail_load; take_lock
+        mail_need_domain "${O_FROM##*@}"
+        pass=$(rand_hex 16)
+        if [[ -n ${MAIL_BOX[$O_FROM]:-} ]]; then
+            confirm "Ящик $O_FROM уже есть. Сменить его пароль и отдать его сайту?"
+            mail_box_value "$pass"; mail_update_box "пароль $O_FROM" "$O_FROM" "$REPLY"
+        else
+            mail_free_addr "$O_FROM"
+            mail_box_create "$O_FROM" "$pass" 104857600 "$d"
+        fi
+        secret_set "$d" mail_host 127.0.0.1 mail_port 465 mail_user "$O_FROM" mail_password "$pass" mail_from "$O_FROM" mail_limit "$O_LIMIT"
+    fi
+    SITE[$d/mail]=$O_MODE
+    if [[ $old == "$O_MODE" ]]; then
+        # Сами настройки ws не изменились, изменился только доступ
+        sorted_sites
+        deploy_check
+        packages_deploy
+        configs_deploy
+    else state_finish "сайт $d отправляет письма через $([[ $O_MODE == local ]] && echo 'этот сервер' || echo "$O_HOST")"; fi
+    say "Отправитель писем: $O_FROM, не больше $O_LIMIT в час. Проверить: ws mail test $d АДРЕС"
+}
+
+cmd_mail_test() {
+    local d to out
+    need_site "${1:-}"; d=$DOMAIN
+    (( $# == 2 )) || die "использование: ws mail test ДОМЕН КОМУ"
+    norm_addr "$2" || exit 1; to=$REPLY
+    on_server
+    [[ ${SITE[$d/mail]} != none ]] || die "$d: отправка писем не настроена: ws mail relay $d --host ..."
+    cms_vars "$d"
+    relay_cmd "$d"
+    local -a cmd; read -ra cmd <<<"$REPLY"
+    if out=$(printf 'To: %s\nSubject: ws test %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\n\nПробное письмо сайта %s.\n' "$to" "$d" "$d" \
+        | as_site "$PREFIX${cmd[0]}" "${cmd[@]:1}" 2>&1); then
+        say "Письмо принято сервером ${SECRET[mail_host]}. Если его нет во входящих, проверьте спам и записи DNS."
+    else
+        [[ -n $out ]] || out=$(tail -n 1 "$ROOT/logs/mail.log" 2>/dev/null) || out=""
+        die "$d: письмо не отправлено: ${out:-причина неизвестна}"
+    fi
+}
+
+cmd_mail() {
+    local sub=${1:-help}
+    (( $# == 0 )) || shift
+    if [[ $sub == help ]]; then mail_usage; return 0; fi
+    state_load
+    case $sub in
+        setup|domain|box|alias|check|out|relay|test) "cmd_mail_$sub" "$@" ;;
+        status) (( $# == 0 )) || die "лишний параметр: $1"; cmd_mail_status ;;
+        dns)
+            (( $# == 1 )) || die "использование: ws mail dns ДОМЕН"
+            norm_domain "$1" || exit 1; DOMAIN=$REPLY
+            mail_ready; mail_load; mail_need_domain "$DOMAIN"; mail_dns "$DOMAIN" ;;
+        update)
+            (( $# == 0 )) || die "лишний параметр: $1"
+            mail_ready; take_lock; sorted_sites; mail_update; webmail_update ;;
+        restore)
+            (( $# == 1 )) || die "использование: ws mail restore ФАЙЛ. Список: ws backup list mail"
+            on_server; sorted_sites
+            if [[ $1 != */* && ! -e $1 ]]; then mail_backup_dir; mail_restore "$REPLY/$1"; else mail_restore "$1"; fi ;;
+        *) die "неизвестная команда: ws mail $sub. Справка: ws mail help" ;;
+    esac
+}
+
+# --- мастер и меню ---
+
+check_mail_host() {
+    norm_domain "$1" || return 1
+    [[ $REPLY == *.*.* || -n ${SITES[$REPLY]:-} ]] || { err "нужно отдельное имя, например mail.$REPLY"; return 1; }
+}
+
+wizard_mail() { # изменить настройки в памяти
+    local h web spam
+    note "Нужен чистый IP-адрес, открытый порт 25 и обратная запись PTR у хостера. Проверить заранее: ws mail check ИМЯ"
+    ask_text h "Имя почтового сервера (например, mail.example.com)" "" check_mail_host
+    ask_yesno web "Установить веб-почту Roundcube на https://$h?" yes
+    ask_yesno spam "Включить фильтр спама?" yes
+    mail_setup "$h" "$web" "$spam"
+}
+
+act_mail() {
+    local a x y
+    state_load
+    [[ $SANDBOX == no ]] || die "в песочнице эта команда не работает"
+    local -a items=("relay|Письма с сайта: через внешний SMTP" "off|Письма с сайта: выключить" "test|Письма с сайта: отправить пробное")
+    if [[ ${SRV[mail]} == none ]]; then items=("setup|Установить почтовый сервер" "check|Проверить, подходит ли сервер для почты" "${items[@]}")
+    else items=("status|Состояние и очередь" "boxes|Ящики: список" "box|Ящики: добавить" "password|Ящики: сменить пароль" "unbox|Ящики: удалить" "aliases|Псевдонимы и пересылки: список" "alias|Псевдонимы и пересылки: добавить" "domains|Домены: список" "domain|Домены: добавить" "dns|Записи DNS домена" "check|Проверить доставку" "out|Отправлять всю почту через внешний SMTP" "direct|Отправлять почту напрямую" "local|Письма с сайта: через этот почтовый сервер" "${items[@]}" "spam|Фильтр спама: включить или выключить" "update|Обновить Stalwart и Roundcube" "stop|Выключить почтовый сервер"); fi
+    choose a "Почта" "" "${items[@]}" "back|Назад"
+    case $a in
+        back) return 0 ;;
+        setup) wizard_mail; state_finish "почтовый сервер ${SRV[mail]}"; mail_next ;;
+        check)
+            x=${SRV[mail]}
+            [[ $x != none ]] || ask_text x "Имя почтового сервера (например, mail.example.com)" "" check_mail_host
+            cmd_mail_check "$x" ;;
+        status) cmd_mail_status ;;
+        boxes) cmd_mail_box list ;;
+        box) ask_text x "Адрес нового ящика" "" norm_addr; cmd_mail_box add "$x" ;;
+        password) ask_text x "Адрес ящика" "" norm_addr; cmd_mail_box password "$x" ;;
+        unbox) ask_text x "Адрес ящика" "" norm_addr; cmd_mail_box remove "$x" ;;
+        aliases) cmd_mail_alias list ;;
+        alias) ask_text x "Новый адрес" "" norm_addr; ask_text y "Куда доставлять письма" "" norm_addr; cmd_mail_alias add "$x" "$y" ;;
+        domains) cmd_mail_domain list ;;
+        domain) ask_text x "Домен (например, example.com)" "" norm_domain; cmd_mail_domain add "$x" ;;
+        dns) ask_text x "Домен" "" norm_domain; cmd_mail dns "$x" ;;
+        out) ask_text x "Адрес SMTP-сервера" "" norm_domain; ask_text y "Порт" 587; ask_text a "Логин" ""; cmd_mail_out --host "$x" --port "$y" --user "$a" ;;
+        direct) cmd_mail_out direct ;;
+        relay)
+            pick_site php || return 0
+            ask_text x "Адрес SMTP-сервера" "" norm_domain; ask_text y "Порт" 465; ask_text a "Логин (обычно адрес ящика)" "" norm_addr
+            cmd_mail_relay "$DOMAIN" --host "$x" --port "$y" --user "$a" ;;
+        local) pick_site php || return 0; cmd_mail_relay "$DOMAIN" --local ;;
+        off) pick_site mail || return 0; cmd_mail_relay "$DOMAIN" --off ;;
+        test) pick_site mail || return 0; ask_text x "Кому" "" norm_addr; cmd_mail_test "$DOMAIN" "$x" ;;
+        spam)
+            ask_yesno x "Фильтр спама включён?" "${SRV[mail_spam]}"
+            SRV[mail_spam]=$x; state_finish "фильтр спама" ;;
+        update) cmd_mail update ;;
+        stop) mail_stop; state_finish "почтовый сервер выключен" ;;
+    esac
+}
+
 # ===== src/cmd/menu.sh =====
 # Меню и мастер первого запуска.
 
@@ -5569,7 +7156,7 @@ wizard_site() { # добавить сайт в память, без сохран
     local d p a def e have
     local -a items=()
     ask_text d "Домен (например, example.com)" "" check_new_domain
-    for p in "${PROFILES[@]}"; do [[ -z ${PROFILE[$p/rules]:-} ]] || items+=("$p|${PROFILE[$p/label]:-}"); done
+    for p in "${PROFILES[@]}"; do [[ -z ${PROFILE[$p/rules]:-} || $p == roundcube ]] || items+=("$p|${PROFILE[$p/label]:-}"); done
     choose p "Что будет на $d?" "" "${items[@]}"
     SITES[$d]=1 TOUCHED[$d]=1
     set_site "$d" profile "$p"
@@ -5638,6 +7225,8 @@ act_first_run() {
         ask_yesno more "Добавить ещё сайт?" no
     done
     if (( ${#SITES[@]} )); then wizard_backup; fi
+    ask_yesno more "Установить почтовый сервер с веб-почтой (ящики на своём домене)?" no
+    [[ $more == no ]] || wizard_mail
     state_finish "первая настройка"
 }
 
@@ -5732,7 +7321,7 @@ menu() {
         choose a "ws $WS_VERSION" "" "list|Сайты: список" "add|Сайты: добавить" "edit|Сайты: изменить или убрать" \
             "server|Компоненты сервера" "ssl|SSL: сертификаты и сроки" "backup|Резервные копии и клонирование" "app|Приложения Node.js" \
             "doctor|Диагностика: найти неполадки" "deploy|Применить настройки заново" "check|Проверка системы" "export|Показать все настройки" \
-            "history|История изменений" "rollback|Отменить последнее изменение" "info|Сведения о сервере и ресурсы" "exit|Выход"
+            "history|История изменений" "rollback|Отменить последнее изменение" "info|Сведения о сервере и ресурсы" "mail|Почта: сервер, ящики, письма с сайтов" "exit|Выход"
         case $a in
             list) run_isolated cmd_site list ;;
             add) run_isolated act_add_site ;;
@@ -5748,6 +7337,7 @@ menu() {
             history) run_isolated cmd_history ;;
             rollback) run_isolated cmd_rollback ;;
             info) run_isolated cmd_info ;;
+            mail) run_isolated act_mail ;;
             exit) return 0 ;;
         esac
     done
@@ -5801,6 +7391,7 @@ main() {
         apply) cmd_apply "$@" ;;
         ssl) cmd_ssl "$@" ;;
         app) cmd_app "$@" ;;
+        mail) cmd_mail "$@" ;;
         backup) cmd_backup "$@" ;;
         restore) cmd_restore "$@" ;;
         db) cmd_password db "$@" ;;

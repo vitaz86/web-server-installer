@@ -46,6 +46,7 @@ main() {
         apply) cmd_apply "$@" ;;
         ssl) cmd_ssl "$@" ;;
         app) cmd_app "$@" ;;
+        mail) cmd_mail "$@" ;;
         backup) cmd_backup "$@" ;;
         restore) cmd_restore "$@" ;;
         db) cmd_password db "$@" ;;

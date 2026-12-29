@@ -44,13 +44,16 @@ packages_missing() { # -> MISSING
     [[ ${SRV[firewall]} != ufw ]] || need+=(ufw)
     # Правила nftables действуют и вместе с ufw
     [[ ${SRV[fail2ban]} == none ]] || need+=(fail2ban nftables python3-systemd)
+    [[ ${SRV[mail]} == none ]] || need+=(xz-utils python3 bind9-dnsutils iproute2)
+    if any_site mail relay || any_site mail local; then need+=(msmtp); fi
+    for v in "${!SITES[@]}"; do [[ ${SITE[$v/profile]} != roundcube || ${SITE[$v/php]} == none ]] || need+=("php${SITE[$v/php]}-sqlite3"); done
     for v in ${SRV[php]//,/ }; do
         [[ $v != none ]] || continue
         need+=("php$v-fpm" "php$v-cli")
         for e in $PHP_EXT $(! has_item "${SRV[db]}" postgresql || echo pgsql); do need+=("php$v-$e"); done
     done
     pkgs_installed "${need[@]}"
-    for p in "${need[@]}"; do [[ $REPLY == *" $p "* ]] || MISSING+=("$p"); done
+    for p in "${need[@]}"; do [[ "$REPLY ${MISSING[*]:-} " == *" $p "* ]] || MISSING+=("$p"); done
 }
 
 sury_configured() { grep -rqs 'packages\.sury\.org/php' "$PREFIX/etc/apt/sources.list" "$PREFIX/etc/apt/sources.list.d"; }

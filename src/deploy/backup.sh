@@ -80,6 +80,14 @@ backup_all() { # backup_all "" | -auto: сбой одного сайта не м
         say "  $d: готово"
         [[ $1 != -auto || $keep == none ]] || backup_rotate "$d" "$keep"
     done
+    if [[ ${SRV[mail]} != none ]]; then
+        run_isolated mail_backup "$1"
+        if (( LAST_RC )); then failed+=" почта"
+        else
+            say "  почта: готово"
+            [[ $1 != -auto || $keep == none ]] || mail_backup_rotate "$keep"
+        fi
+    fi
     if [[ -n $failed ]]; then
         log_event "копии не созданы:$failed"
         die "копии не созданы:$failed"
@@ -94,6 +102,14 @@ backup_list() {
         any=yes
         printf '  %6s МБ  %s\n' "$(du -m -- "$f" | cut -f1)" "${f#"$PREFIX"}"
     done
+    if [[ -z ${1:-} || $1 == mail ]]; then
+        mail_backup_dir
+        for f in "$REPLY"/mail-*.tar; do
+            [[ -f $f ]] || continue
+            any=yes
+            printf '  %6s МБ  %s\n' "$(du -m -- "$f" | cut -f1)" "${f#"$PREFIX"}"
+        done
+    fi
     [[ $any == yes ]] || say "Копий пока нет. Создать: ws backup create all"
 }
 
@@ -104,6 +120,7 @@ backup_open() { # прочитать описание копии -> BK_DOMAIN BK
         got=$(sha256sum < "$file")
         [[ ${got%% *} == "$(cat -- "$file.sha256")" ]] || die "копия повреждена: контрольная сумма не совпала"
     fi
+    [[ ${file##*/} != mail-*.tar ]] || die "это копия почты. Восстановить: ws mail restore ФАЙЛ"
     run_cmd "проверка копии" gzip -t "$file"
     BK_WORK=$(mktemp -d)
     run_cmd "чтение копии" tar -xzf "$file" -C "$BK_WORK" --no-same-owner --occurrence=1 site.conf info secrets db.sql
@@ -415,6 +432,7 @@ restore_new() { # сайта ещё нет: создать его по опис�
         SITE[$DOMAIN/locked]=yes
         SITE[$DOMAIN/www]=no
     fi
+    [[ ${BK[mail]:-none} == none ]] || note "Отправку писем для $DOMAIN настройте заново: ws mail relay $DOMAIN"
     if [[ $FILL_CLONE == yes ]]; then state_finish "копия $BK_DOMAIN на $DOMAIN"; else state_finish "восстановлен сайт $DOMAIN"; fi
 }
 
@@ -468,7 +486,7 @@ cmd_backup() {
     case $sub in
         list) (( $# <= 1 )) || die "лишний параметр: $2"; backup_list "${1:-}"; return ;;
         create|check) ;;
-        *) die "использование: ws backup create all|ДОМЕН, ws backup list [ДОМЕН], ws backup check ФАЙЛ" ;;
+        *) die "использование: ws backup create all|mail|ДОМЕН, ws backup list [ДОМЕН], ws backup check ФАЙЛ" ;;
     esac
     on_server
     target=${1:-}
@@ -484,7 +502,12 @@ cmd_backup() {
     [[ ${2:-} != --auto ]] || WS_LOCK_WAIT=${WS_LOCK_WAIT:-3600}
     take_lock
     state_load   # пока ждали, настройки могли измениться
-    if [[ $target == all ]]; then
+    if [[ $target == mail ]]; then
+        (( $# == 1 )) || die "лишний параметр: $2"
+        [[ ${SRV[mail]} != none ]] || die "почтового сервера нет. Установить: ws mail setup ИМЯ"
+        mail_backup ""
+        say "Копия: ${REPLY#"$PREFIX"}"
+    elif [[ $target == all ]]; then
         [[ -z ${2:-} || $2 == --auto ]] || die "лишний параметр: $2"
         backup_all "${2:+-auto}"
     else
@@ -636,6 +659,6 @@ site_purge() {
     [[ -z $(user_home "$u") ]] || run_cmd "удаление пользователя $u" userdel "$u"
     if getent group "$u" >/dev/null; then run_cmd "удаление группы $u" groupdel "$u"; fi
     if [[ -d $PREFIX/etc/letsencrypt/live/ws-$d ]]; then run_cmd "удаление сертификата $d" certbot delete --non-interactive --cert-name "ws-$d"; fi
-    rm -f -- "${ETC_DIR:?}/secrets/${d:?}" "${ETC_DIR:?}/env/${d:?}" "${ETC_DIR:?}/ssl/${d:?}.crt" "${ETC_DIR:?}/ssl/${d:?}.key"
+    rm -f -- "${ETC_DIR:?}/secrets/${d:?}" "${ETC_DIR:?}/env/${d:?}" "${ETC_DIR:?}/ssl/${d:?}.crt" "${ETC_DIR:?}/ssl/${d:?}.key" "${PREFIX}/etc/ws-mail/${d:?}.conf"
     say "Сайт $d удалён. Копия: ${copy#"$PREFIX"}"
 }

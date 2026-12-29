@@ -20,7 +20,7 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws site adopt ДОМЕН --profile ТИП --from КАТАЛОГ [--from-db БАЗА]
                               перенести под управление ws сайт, созданный вручную
   ws site purge ДОМЕН         сделать копию и удалить сайт полностью: файлы, базу, пользователя
-  ws backup create all|ДОМЕН  копия сайта: файлы, база, настройки
+  ws backup create all|mail|ДОМЕН  копия сайтов (файлы, база, настройки) или почты
   ws backup list [ДОМЕН]
   ws backup check ФАЙЛ        цела ли копия и загружается ли её база
   ws restore ФАЙЛ [--as ДОМЕН]  вернуть сайт из копии, в том числе на новом сервере
@@ -31,6 +31,7 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws app update               свежие выпуски Node.js, приложения перезапускаются
   ws ssl status               сертификаты и сроки
   ws ssl issue ДОМЕН [--skip-dns-check]
+  ws mail                     почта: сервер, ящики, DNS, письма с сайтов (справка: ws mail help)
   ws db password ДОМЕН        новый пароль базы
   ws sftp password ДОМЕН      новый пароль SFTP
   ws server show              компоненты сервера
@@ -39,6 +40,8 @@ ws $WS_VERSION - настройка веб-сервера без панели у
                 [--firewall ufw|none]   файрвол: открыты только SSH, 80 и 443
                 [--fail2ban ssh|all|none]   блокировать подбор паролей: SSH или ещё и вход на сайты
                 [--swap auto|2G|none]   файл подкачки
+                [--mail none]   остановить почтовый сервер (включить: ws mail setup)
+                [--mail-spam yes|no]    фильтр спама
   ws profiles                 типы сайтов и требования
   ws info                     сведения о сервере: ОС, процессор, память, диски, сеть, программы
   ws check                    проверка системы, ничего не меняет
@@ -209,9 +212,12 @@ site_access() {
         say "Вход на закрытый сайт: ws / ${SECRET[http_password]:-ещё не создан}"
     fi
     if [[ -n ${SECRET[cms_password]:-} && ${SECRET[cms_state]:-} == done ]]; then
-        cms_admin "$d"
-        say "Админка: $scheme://$d/$REPLY"
-        say "        ${SECRET[cms_user]} / ${SECRET[cms_password]} (если не меняли после установки)"
+        if [[ ${SITE[$d/profile]} == roundcube ]]; then say "Веб-почта: вход адресом и паролем ящика. Ящики: ws mail box list"
+        else
+            cms_admin "$d"
+            say "Админка: $scheme://$d/$REPLY"
+            say "        ${SECRET[cms_user]} / ${SECRET[cms_password]} (если не меняли после установки)"
+        fi
     fi
     if [[ ${SITE[$d/db]} != none ]]; then
         say "База:   ${SITE[$d/db_name]}, сервер localhost"
@@ -293,7 +299,7 @@ cmd_server() {
             (( $# )) || die "укажите, что изменить"
             while (( $# )); do
                 case $1 in
-                    --web|--db|--php|--node|--email|--backup|--firewall|--fail2ban|--swap) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
+                    --web|--db|--php|--node|--email|--backup|--firewall|--fail2ban|--swap|--mail|--mail-spam) need_arg "$@"; key=${1#--}; SRV[${key//-/_}]=$2; [[ $1 != --mail || $2 != none ]] || mail_stop; shift 2 ;;
                     *) die "неизвестный параметр: $1" ;;
                 esac
             done

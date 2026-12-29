@@ -66,7 +66,7 @@ wizard_site() { # добавить сайт в память, без сохран
     local d p a def e have
     local -a items=()
     ask_text d "Домен (например, example.com)" "" check_new_domain
-    for p in "${PROFILES[@]}"; do [[ -z ${PROFILE[$p/rules]:-} ]] || items+=("$p|${PROFILE[$p/label]:-}"); done
+    for p in "${PROFILES[@]}"; do [[ -z ${PROFILE[$p/rules]:-} || $p == roundcube ]] || items+=("$p|${PROFILE[$p/label]:-}"); done
     choose p "Что будет на $d?" "" "${items[@]}"
     SITES[$d]=1 TOUCHED[$d]=1
     set_site "$d" profile "$p"
@@ -135,6 +135,8 @@ act_first_run() {
         ask_yesno more "Добавить ещё сайт?" no
     done
     if (( ${#SITES[@]} )); then wizard_backup; fi
+    ask_yesno more "Установить почтовый сервер с веб-почтой (ящики на своём домене)?" no
+    [[ $more == no ]] || wizard_mail
     state_finish "первая настройка"
 }
 
@@ -229,7 +231,7 @@ menu() {
         choose a "ws $WS_VERSION" "" "list|Сайты: список" "add|Сайты: добавить" "edit|Сайты: изменить или убрать" \
             "server|Компоненты сервера" "ssl|SSL: сертификаты и сроки" "backup|Резервные копии и клонирование" "app|Приложения Node.js" \
             "doctor|Диагностика: найти неполадки" "deploy|Применить настройки заново" "check|Проверка системы" "export|Показать все настройки" \
-            "history|История изменений" "rollback|Отменить последнее изменение" "info|Сведения о сервере и ресурсы" "exit|Выход"
+            "history|История изменений" "rollback|Отменить последнее изменение" "info|Сведения о сервере и ресурсы" "mail|Почта: сервер, ящики, письма с сайтов" "exit|Выход"
         case $a in
             list) run_isolated cmd_site list ;;
             add) run_isolated act_add_site ;;
@@ -245,6 +247,7 @@ menu() {
             history) run_isolated cmd_history ;;
             rollback) run_isolated cmd_rollback ;;
             info) run_isolated cmd_info ;;
+            mail) run_isolated act_mail ;;
             exit) return 0 ;;
         esac
     done

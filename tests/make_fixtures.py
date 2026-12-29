@@ -114,3 +114,24 @@ z("modx-3.2.5-pl.zip", {"modx-3.2.5-pl/index.php": "", "modx-3.2.5-pl/setup/inde
 json.dump([{"name": n} for n in ("v3.2.4-pl", "v3.2.5-pl", "v3.3.0-rc1", "v2.8.8-pl")], open(os.path.join(out, "modxcms_revolution_tags"), "w"), indent=1)
 open(os.path.join(out, "wp-cli-3.0.1.phar"), "w").write(W)
 rel("wp-cli/wp-cli", [("v3.0.1", False, "wp-cli-3.0.1.phar")])
+# Почта: Stalwart, stalwart-cli и Roundcube
+def tar(name, mode, files):
+    with tarfile.open(os.path.join(out, name), mode) as t:
+        for k, b in files.items():
+            i = tarfile.TarInfo(k); b = b.encode(); i.size = len(b); i.mode = 0o644; t.addfile(i, io.BytesIO(b))
+sha = lambda n: hashlib.sha256(open(os.path.join(out, n), "rb").read()).hexdigest()
+FAKE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_stalwart.py"), encoding="utf8").read()
+tar("stalwart-x86_64-unknown-linux-gnu.tar.gz", "w:gz", {"stalwart": FAKE})
+tar("stalwart-cli-x86_64-unknown-linux-gnu.tar.xz", "w:xz", {"stalwart-cli-x86_64-unknown-linux-gnu/stalwart-cli": FAKE})
+open(os.path.join(out, "stalwart-x86_64-unknown-linux-gnu.tar.gz.sha256"), "w").write(sha("stalwart-x86_64-unknown-linux-gnu.tar.gz") + "  x\n")
+json.dump([{"tag_name": t} for t in ("v1.5.0", "v1.4.10", "v1.4.2", "v1.4.11-rc.1", "v1.4.0")], open(os.path.join(out, "stalwartlabs_stalwart_releases"), "w"), indent=1)
+RC = "<?php chdir(__DIR__ . '/..'); $d = dirname(getcwd()) . '/webmail'; $config = []; include 'config/config.inc.php'; if (getenv('RC_FAIL') || strlen($config['des_key']) !== 24) exit(1);\n" \
+     "file_put_contents(\"$d/db.sqlite\", VER . \"\\n\", FILE_APPEND);\n"
+for v in ("1.7.7", "1.7.10"):
+    d = f"roundcubemail-{v}/"
+    tar(f"roundcubemail-{v}-complete.tar.gz", "w:gz", {d + k: t for k, t in {"public_html/index.php": "", "public_html/static.php": "", "public_html/installer.php": "", "installer/index.php": "", "bin/initdb.sh": "",
+        "bin/updatedb.sh": RC.replace("VER", f"'{v}'"), "SQL/sqlite.initial.sql": "", "config/defaults.inc.php": "", "plugins/password/drivers/x.php": "",
+        "program/include/iniset.php": f"<?php\ndefine('RCMAIL_VERSION', '{v}');\n"}.items()})
+rel("roundcube/roundcubemail", [("1.8.0", False, "roundcubemail-1.7.7-complete.tar.gz"), ("1.7.7", False, "roundcubemail-1.7.7-complete.tar.gz")])
+os.rename(os.path.join(out, "roundcube_roundcubemail_releases"), os.path.join(out, "rc_old"))
+rel("roundcube/roundcubemail", [("1.7.7", False, "roundcubemail-1.7.7-complete.tar.gz"), ("1.7.10", False, "roundcubemail-1.7.10-complete.tar.gz")])

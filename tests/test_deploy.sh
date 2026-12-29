@@ -14,9 +14,9 @@ make_stubs() { # один раз на прогон; своё состояние 
             enable) [[ -z ${UFW_FAIL:-} ]] || { echo "ERROR: problem running"; exit 1; }; : > "$F/ufw.on" ;;
             disable) rm -f "$F/ufw.on" ;;
         esac'
-    stub ss '[[ "$*" != *-ltnp || -z ${SS_T:-} ]] || echo -e "$SS_T"; [[ "$*" != *-lunp || -z ${SS_U:-} ]] || echo -e "$SS_U"; [[ -z ${BUSY:-} ]] || echo "LISTEN 0 1 *:80 *:* users:((\"$BUSY\",pid=1,fd=1))"'
+    stub ss '[[ ! -e $F/active.mail || -n ${MAIL_DEAF:-} || "$*" != *"sport = :"@(25|465|587|993) ]] || echo "LISTEN 0 1 *:25 *:* users:((\"stalwart\",pid=1,fd=1))"; [[ "$*" != *-ltnp || -z ${SS_T:-} ]] || echo -e "$SS_T"; [[ "$*" != *-lunp || -z ${SS_U:-} ]] || echo -e "$SS_U"; [[ -z ${BUSY:-} ]] || echo "LISTEN 0 1 *:80 *:* users:((\"$BUSY\",pid=1,fd=1))"'
     stub ip 'echo "2: eth0 inet 203.0.113.5/24 scope global eth0"'
-    stub dig '[[ $* != *" A" || " ${DNS:-} " != *" $4 "* ]] || echo "${DNS_IP:-203.0.113.5}"'
+    stub dig '[[ $* != *" A" || " ${DNS:-} " != *" $4 "* ]] || echo "${DNS_IP:-203.0.113.5}"; [[ ! -f $F/dns ]] || sed -n "s|^$4 $5 ||p" "$F/dns"'
     stub install 'a=(); while (($#)); do case $1 in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done; exec /usr/bin/install "${a[@]}"'
     stub useradd 'u=${!#}; while (($#)); do [[ $1 != --home-dir ]] || h=$2; shift; done; echo "$h" > "$F/users/$u"'
     stub groupadd ': > "$F/grp"'
@@ -43,7 +43,7 @@ make_stubs() { # один раз на прогон; своё состояние 
     stub systemd-detect-virt '[[ "$*" == *--container* ]] && [[ -n ${CONTAINER:-} ]] || echo kvm; [[ "$*" != *--container* || -n ${CONTAINER:-} ]]'
     stub stat '[[ "$*" != "-f -c %T"* ]] || { echo "${FS:-ext2/ext3}"; exit; }; exec /usr/bin/stat "$@"'
     stub fail2ban-client '[[ -z ${F2B_FAIL:-} ]] || { echo "ERROR: jail"; exit 1; }'
-    stub systemctl 's=${!#}; [[ $s != *.swap ]] || { [[ $1 != enable ]] || echo "$F/var/lib/ws/swapfile file 2097148 0 -2" >> "$F/proc/swaps"; exit 0; }; [[ $s != ws-app-* ]] || exec "$STUBS/app" "$1" "$s"; case $1 in is-active) [[ -e $F/active.$s ]]; exit;; disable) rm -f "$F/active.$s"; [[ $s != nginx || ! -s $F/real/pid ]] || { kill "$(cat "$F/real/pid")"; while [[ -e $F/real/pid ]]; do sleep 0.05; done; }
+    stub systemctl 's=${!#}; [[ $s != *.swap ]] || { [[ $1 != enable ]] || echo "$F/var/lib/ws/swapfile file 2097148 0 -2" >> "$F/proc/swaps"; exit 0; }; [[ $s != ws-app-* ]] || exec "$STUBS/app" "$1" "$s"; [[ $s != ws-mail* ]] || exec "$STUBS/mail" "$1"; case $1 in is-active) [[ -e $F/active.$s ]]; exit;; disable) rm -f "$F/active.$s"; [[ $s != nginx || ! -s $F/real/pid ]] || { kill "$(cat "$F/real/pid")"; while [[ -e $F/real/pid ]]; do sleep 0.05; done; }
           [[ ! -s $F/web.$s ]] || { kill -9 "$(cat "$F/web.$s")"; rm "$F/web.$s"; };; enable|reload|restart) : > "$F/active.$s"
           if [[ $s =~ ^php(.*)-fpm$ ]]; then rm -f "$F"/run/php/*-${BASH_REMATCH[1]}.sock; for x in $(sed -n "s|^listen = ||p" "$F/etc/php/${BASH_REMATCH[1]}/fpm/pool.d/"*.conf); do : > "$F$x"; done; fi
           [[ $s != nginx ]] || "$F/ngx" reload
@@ -92,6 +92,21 @@ case $1 in
         PATH=/usr/bin:/bin $F$c </dev/null >"$F/app.log" 2>&1 & echo $! > "$pid" ;;
 esac
 N
+    # Почтовый сервер: что systemd сделал бы со службой ws-mail
+    cat > "$STUBS/mail" <<'N'
+#!/bin/bash
+b=$F/opt/stalwart/current/stalwart
+case $1 in
+    is-active) [[ -e $F/active.mail ]]; exit ;;
+    stop|disable) rm -f "$F/active.mail" "$F/mail.mode" ;;
+    start|restart) rm -f "$F/active.mail" "$F/mail.mode"
+        [[ -x $b && -s $F/etc/stalwart/config.json && -s $F/etc/stalwart/tls/mail.key && -d $F/var/lib/stalwart && -f $F/etc/systemd/system/ws-mail.service ]] || exit 1
+        [[ " ${MAIL_BROKEN:-} " != *" $(readlink "$F/opt/stalwart/current") "* ]] || exit 1
+        [[ ! -f $F/run/ws-mail.env ]] || { [[ $(stat -c %a "$F/run/ws-mail.env") == 600 ]] || exit 1; printf %s "$(sed -n 's/^STALWART_RECOVERY_ADMIN=//p' "$F/run/ws-mail.env")" > "$F/mail.mode"; }
+        : > "$F/active.mail" ;;
+esac
+exit 0
+N
     # Настоящий Nginx: копия конфигов с путями в $F и портами $PORT и $PORT+1
     cat > "$STUBS/ngx" <<'N'
 #!/bin/bash
@@ -113,10 +128,12 @@ N
     stub nginx '[[ $1 != -v ]] || { echo "nginx version: nginx/${NGX_VER:-1.24.0} (Ubuntu)" >&2; exit; }; [[ -z ${NGX_FAIL:-} ]] || { echo "emerg: сломано" >&2; exit 1; }; exec "$F/ngx" test'
     stub curl 'a=(); for x in "$@"; do [[ $x =~ ^([^/]*):80:(.*)$ ]] && x=${BASH_REMATCH[1]}:$PORT:127.0.0.1; [[ $x == http://* && ! $x =~ ^http://[^/]*:[0-9]+/ ]] && x=$(sed -E "s#^http://([^/]*)/#http://\1:$PORT/#" <<<"$x"); a+=("$x"); done
         [[ "$*" != *packages.sury.org* && "$*" != *cloudsmith* ]] || { for ((i=1;i<=$#;i++)); do [[ ${!i} != -o ]] || { j=$((i+1)); echo key > "${!j}"; }; done; exit 0; }
+        [[ "$*" != *127.0.0.1:8480/* ]] || { [[ -e $F/active.mail ]]; exit; }
         [[ "$*" != *nodejs.org*SHASUMS* ]] || { cat "$STUBS/fx/SHASUMS${NODE_NEW:-}"; exit; }
         if [[ "$*" == *github.com* || "$*" == *modx.com* || "$*" == *drupal.org* || "$*" == *prestashop-project.org* || "$*" == *nodejs.org* ]]; then
             for ((i=1;i<=$#;i++)); do [[ ${!i} != -o ]] || { j=$((i+1)); o=${!j}; }; [[ ${!i} != https://* ]] || u=${!i}; done
             f=${u##*/}; [[ $u != *api.github.com* ]] || { f=${u#*repos/}; f=${f//\//_}; f=${f%%\?*}; }
+            [[ -n ${o:-} ]] || { cat "$STUBS/fx/$f" || exit 22; exit 0; }
             cp "$STUBS/fx/$f" "$o" || exit 22; [[ -z ${BADSHA:-} || $f != *.zip ]] || echo x >> "$o"; exit 0
         fi
         exec /usr/bin/curl "${a[@]}"'

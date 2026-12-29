@@ -84,6 +84,7 @@ php_value[session.save_path] = $dir/tmp
 php_value[session.gc_probability] = 1
 php_value[session.gc_divisor] = 1000
 CONF
+    if [[ ${SITE[$d/mail]} != none ]]; then relay_cmd "$d"; printf 'php_admin_value[sendmail_path] = "%s"\n' "$REPLY"; fi
     [[ ! -f $custom ]] || cat -- "$custom"
 }
 

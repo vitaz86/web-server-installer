@@ -170,6 +170,9 @@ doc_backups() {
         age=$(( (now - $(stat -c %Y -- "$new")) / 86400 ))
         (( age <= 7 )) || doc_warn "$d: последней копии $age дн." "ws backup create $d"
     done
+    [[ ${SRV[mail]} != none ]] || return 0
+    mail_backup_dir
+    if [[ -z $(find "$REPLY" -name 'mail-*.tar' -mtime -8 -print -quit 2>/dev/null) ]]; then doc_warn "почта: нет копии за последнюю неделю" "ws backup create mail"; fi
 }
 
 doc_exposed() { # базы не должны быть видны из интернета
@@ -201,6 +204,48 @@ doc_guard() { # подкачка и защита от подбора парол�
     if (( ${total:-0} > 0 && total < 3900 )); then doc_warn "нет подкачки: при нехватке памяти ядро остановит базу или PHP" "ws server set --swap auto"; fi
 }
 
+doc_mail() {
+    local d x port n
+    [[ ${SRV[mail]} != none ]] || return 0
+    head_ "Почта"
+    doc_service "$MAIL_UNIT" "почтовый сервер"
+    svc_active "$MAIL_UNIT" || return 0
+    if ! mail_login; then doc_bad "почтовый сервер не принимает вход ws" "ws deploy"; return 0; fi
+    for port in $MAIL_PORTS; do
+        port_holder "$port"
+        [[ $REPLY == stalwart ]] || doc_bad "порт почты $port не слушает почтовый сервер" "systemctl restart ws-mail, причина: journalctl -u ws-mail -n 50"
+    done
+    ssl_select "${SRV[mail]}"
+    if [[ $CERT_KIND == le ]]; then
+        x=$(openssl s_client -connect 127.0.0.1:993 -servername "${SRV[mail]}" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || x=""
+        [[ -n $x && $x == "$(openssl x509 -in "$PREFIX$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null)" ]] \
+            || doc_bad "почта отдаёт не тот сертификат, что сайт ${SRV[mail]}" "ws deploy, затем systemctl reload ws-mail"
+    fi
+    x=$(dns_ips "${SRV[mail]}" | grep -v : | head -1) || x=""
+    if [[ -n $x ]]; then
+        x=$(dig +short +time=3 +tries=2 -x "$x" 2>/dev/null | head -1) || x=""
+        [[ ${x%.} == "${SRV[mail]}" ]] || doc_warn "обратная запись (PTR) адреса сервера: ${x:-нет}, а должна быть ${SRV[mail]}" "задаётся в панели хостера VPS"
+    fi
+    mail_load
+    for d in $(sorted_keys MAIL_DOM); do
+        if [[ $d == "${SRV[mail]}" ]] && ! printf '%s\n' "${!MAIL_BOX[@]}" | grep -q "@${d//./\\.}\$"; then continue; fi
+        mail_dns "$d" quiet
+        if (( DNS_BAD )); then doc_warn "$d: не хватает записей DNS для почты: $DNS_BAD" "ws mail dns $d"; else doc_ok "$d: записи DNS на месте"; fi
+    done
+    x=$(mail_rows QueuedMessage id) || x=""
+    n=$(grep -c . <<<"$x") || n=0
+    (( n < 50 )) || doc_warn "в очереди $n писем: они не уходят или их слишком много" "ws mail status, ws mail check"
+    mail_current; d=$REPLY
+    if mail_latest 2>/dev/null && [[ $REPLY != "$d" ]]; then doc_warn "Stalwart $d: вышла $REPLY" "ws mail update"; fi
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/profile]} == roundcube ]] || continue
+        port=$(webmail_version "$PREFIX/var/www/$d/private/roundcube")
+        x=$(curl -fsSL --proto '=https' -m 30 "https://api.github.com/repos/roundcube/roundcubemail/releases?per_page=50" 2>/dev/null \
+            | grep -oE '"tag_name": *"1\.7\.[0-9]+"' | grep -oE '1\.7\.[0-9]+' | sort -V | tail -1) || x=""
+        [[ -z $x || -z $port || $x == "$port" ]] || doc_warn "Roundcube $port: вышла $x, в новых версиях закрывают уязвимости" "ws mail update"
+    done
+}
+
 cmd_doctor() {
     local d
     state_load
@@ -214,6 +259,7 @@ cmd_doctor() {
     for d in "${SITE_LIST[@]}"; do
         if [[ ${SITE[$d/enabled]} == yes ]]; then doc_site "$d"; else say "  -    $d: отключён"; fi
     done
+    doc_mail
     head_ "Версии и обновления"
     doc_versions; doc_updates
     head_ "Ресурсы и копии"

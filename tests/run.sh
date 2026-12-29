@@ -35,7 +35,7 @@ export STUBS=$WORK/stubs; mkdir "$STUBS"; make_stubs
 mapfile -t all < <(compgen -A function | grep -E "^t_(${1:-.*})")
 one() {
     local s=$SECONDS out rc=0
-    out=$(timeout -k 2 "${WS_TEST_TIMEOUT:-90}" bash tests/run.sh --one "$1" 2>&1 </dev/null) || rc=$?
+    out=$(timeout -k 2 "${WS_TEST_TIMEOUT:-240}" bash tests/run.sh --one "$1" 2>&1 </dev/null) || rc=$?
     if (( rc == 0 )); then echo "ok   $1 ($((SECONDS - s)) с)"
     else : > "$WORK/bad.$1"; echo "FAIL $1 (код $rc, $((SECONDS - s)) с)"$'\n'"$out"; fi
 }

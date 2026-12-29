@@ -64,3 +64,14 @@ confirm() { # подтверждение изменений
     ask_yesno ok "$1" yes
     [[ $ok == yes ]] || { say "Отменено, ничего не изменено."; exit 0; }
 }
+
+ask_secret() { # ask_secret ПЕРЕМЕННАЯ "вопрос": без показа на экране; без терминала - строка из stdin
+    local value=""
+    if interactive; then
+        printf '%s: ' "$2" >&2
+        IFS= read -rs value || { printf '\n' >&2; die "ввод прерван, ничего не изменено"; }
+        printf '\n' >&2
+    else IFS= read -r value || true; fi
+    [[ $value != *[[:cntrl:]]* ]] || die "в пароле недопустимые символы"
+    printf -v "$1" '%s' "$value"
+}

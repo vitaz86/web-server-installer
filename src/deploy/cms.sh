@@ -129,9 +129,9 @@ cms_clean() { # вернуть заготовку и пустую базу; вы
     local d=$1
     CMS_BUSY=""
     cms_vars "$d"
-    rm -rf -- "${PUB:?}" "${ROOT:?}/private/storage" "${ROOT:?}/private/drupal" "${ROOT:?}/tmp/ws-unpack" "${ROOT:?}/tmp/ws-outer"
+    rm -rf -- "${PUB:?}" "${ROOT:?}/private/storage" "${ROOT:?}/private/drupal" "${ROOT:?}/private/roundcube" "${ROOT:?}/private/webmail" "${ROOT:?}/tmp/ws-unpack" "${ROOT:?}/tmp/ws-outer"
     make_public "$d"
-    db_recreate "$d" || return 1
+    [[ ${SITE[$d/db]} == none ]] || db_recreate "$d" || return 1
     secret_set "$d" cms_state none cms_admin ""
 }
 
@@ -148,9 +148,11 @@ cms_install() {
     [[ ${SECRET[cms_state]:-none} != done ]] || return 0
     head_ "Установка ${PROFILE[$P/label]} на $d"
     is_placeholder "$PUB" || die "$d: в public уже есть файлы, CMS поверх них не ставлю"
-    n=$(db_count "$d")
-    [[ $n == 0 ]] || die "$d: в базе ${SITE[$d/db_name]} уже есть таблицы, CMS поверх них не ставлю"
-    [[ -n ${SECRET[db_password]:-} ]] || die "$d: пароль базы неизвестен. Задать новый: ws db password $d"
+    if [[ ${SITE[$d/db]} != none ]]; then
+        n=$(db_count "$d")
+        [[ $n == 0 ]] || die "$d: в базе ${SITE[$d/db_name]} уже есть таблицы, CMS поверх них не ставлю"
+        [[ -n ${SECRET[db_password]:-} ]] || die "$d: пароль базы неизвестен. Задать новый: ws db password $d"
+    fi
 
     CMS_TMP=$(mktemp -d); chmod 755 "$CMS_TMP"
     # Пароль: OpenCart принимает не больше 20 символов, Joomla - не меньше 12
@@ -160,14 +162,16 @@ cms_install() {
     rm -f -- "$PUB/index.html"
     "cms_files_$RULES"
     export C_TITLE=${SITE[$d/cms_title]} C_USER=${SITE[$d/cms_user]} C_EMAIL=${SITE[$d/cms_email]} \
-        C_PASS=${SECRET[cms_password]} C_DBPASS=${SECRET[db_password]}
+        C_PASS=${SECRET[cms_password]} C_DBPASS=${SECRET[db_password]:-}
     "cms_setup_$RULES"
     unset C_TITLE C_USER C_EMAIL C_PASS C_DBPASS
     n=${PROFILE[$P/installer]:-}
     [[ -z $n ]] || rm -rf -- "${PUB:?}/$n"
     [[ -s $PUB/${PROFILE[$P/config]} ]] || die "$d: установщик не создал ${PROFILE[$P/config]}, подробности: $LOG_DIR/deploy.log"
-    n=$(db_count "$d")
-    [[ $n != 0 ]] || die "$d: установщик не создал таблицы в базе, подробности: $LOG_DIR/deploy.log"
+    if [[ ${SITE[$d/db]} != none ]]; then
+        n=$(db_count "$d")
+        [[ $n != 0 ]] || die "$d: установщик не создал таблицы в базе, подробности: $LOG_DIR/deploy.log"
+    fi
     site_modes "$d"
     CMS_BUSY=""
     secret_set "$d" cms_state done cms_scheme "$SCHEME"
@@ -208,14 +212,17 @@ cms_https_sync() { # сертификат мог появиться уже по�
 }
 
 cms_cron() { # задания установленных CMS -> текст
-    local d f
+    local d f php
     for d in "${SITE_LIST[@]}"; do
         secret_load "$d"
         # Клон не должен рассылать письма и обрабатывать заказы, пока его не открыли
         [[ ${SECRET[cms_clone]:-} != yes || ${SITE[$d/locked]} == no ]] || continue
+        php=/usr/bin/php${SITE[$d/php]}
+        # Консольный PHP настройки пула не читает
+        if [[ ${SITE[$d/mail]} != none ]]; then relay_cmd "$d"; php+=" -d sendmail_path='$REPLY'"; fi
         f=cms_cron_${PROFILE[${SITE[$d/profile]}/rules]:-}
         if [[ ${SITE[$d/enabled]} == yes && -s $PREFIX/var/www/$d/public/${PROFILE[${SITE[$d/profile]}/config]:-.} ]] && declare -F "$f" >/dev/null; then
-            printf '*/5 * * * * %s %s >/dev/null 2>&1\n' "${SITE[$d/user]}" "$("$f" "/usr/bin/php${SITE[$d/php]}" "/var/www/$d/public")"
+            printf '*/5 * * * * %s %s >/dev/null 2>&1\n' "${SITE[$d/user]}" "$("$f" "$php" "/var/www/$d/public")"
         fi
     done
 }

@@ -59,6 +59,7 @@ fw_plan() { # что изменится, до подтверждения
     ssh_ports
     (( ${#SSH_PORTS[@]} )) || { warn "порт SSH определить не удалось, поэтому файрвол не будет включён"; return 0; }
     [[ ${SRV[web]} == none ]] || web=", 80, 443"
+    [[ ${SRV[mail]} == none ]] || web+=", почта ${MAIL_PORTS// /, }"
     p="${SSH_PORTS[*]}"
     head_ "Файрвол"
     say "  будет включён ufw, снаружи останутся порты: SSH ${p// /, }$web"
@@ -68,6 +69,7 @@ fw_plan() { # что изменится, до подтверждения
             if [[ $proto == t ]]; then
                 [[ " ${SSH_PORTS[*]} " != *" $p "* ]] || continue
                 [[ ${SRV[web]} == none || ( $p != 80 && $p != 443 ) ]] || continue
+                [[ ${SRV[mail]} == none || " $MAIL_PORTS " != *" $p "* ]] || continue
             else [[ $p != 68 && $p != 546 ]] || continue; fi   # DHCP ufw пропускает сам
             extra+="${extra:+, }$p/${proto}"; extra=${extra/%\/t//tcp}; extra=${extra/%\/u//udp}
             [[ $name == "?" ]] || extra+=" ($name)"
@@ -111,7 +113,21 @@ fw_deploy() {
 }
 
 fw_web_ports() {
+    fw_mail_ports
     [[ ${SRV[web]} != none ]] || return 0
     run_cmd "порт 80 в файрволе" ufw allow 80/tcp
     run_cmd "порт 443 в файрволе" ufw allow 443/tcp
+}
+
+fw_mail_ports() {
+    local p added
+    if [[ ${SRV[mail]} != none ]]; then
+        for p in $MAIL_PORTS; do run_cmd "порт почты $p в файрволе" ufw allow "$p/tcp" comment ws-mail; done
+        return 0
+    fi
+    # Закрываются только порты, которые открыл ws
+    added=$(LC_ALL=C ufw show added 2>/dev/null) || added=""
+    for p in $MAIL_PORTS; do
+        if grep -Eq "^ufw allow $p/tcp comment 'ws-mail'" <<<"$added"; then run_cmd "порт почты $p в файрволе" ufw delete allow "$p/tcp"; fi
+    done
 }

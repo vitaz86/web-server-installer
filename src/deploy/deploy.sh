@@ -20,6 +20,7 @@ deploy_check() { # до вопроса «Продолжить?»: всё, что
     web_check
     db_check
     node_check
+    mail_check
     fw_check
     (( ${#ERRORS[@]} == 0 )) && return 0
     for v in "${ERRORS[@]}"; do err "$v"; done
@@ -40,6 +41,7 @@ deploy_plan() { # что произойдёт на сервере
     web_managed
     if [[ -n $REPLY && $REPLY != "${SRV[web]}" ]]; then warn "${LABEL[$REPLY]} будет остановлен, сайты прервутся на несколько секунд"; fi
     web_notes
+    mail_plan
     fw_plan
     f2b_plan
     swap_plan
@@ -57,6 +59,8 @@ configs_write() {
     php_write
     web_write
     node_write
+    mail_write
+    relay_write
     logrotate_write
     cron=$(cms_cron)
     [[ -z $cron ]] || gen_file /etc/cron.d/ws 644 "# Создано ws: планировщики CMS."$'\n'"$cron"
@@ -103,6 +107,8 @@ deploy_files_plan() { # для --dry-run
     sftp_write
     gen_cleanup /etc/php/
     gen_cleanup /etc/systemd/system/ws-app-
+    gen_cleanup "$UNIT_DIR/$MAIL_UNIT"
+    gen_cleanup "$MAIL_ETC/"
     (( ${#GEN_CHANGED[@]} )) || say "  нет, всё уже соответствует настройкам"
 }
 
@@ -116,6 +122,7 @@ configs_deploy() { # все конфиги одной транзакцией
     # Новые пулы работают до переключения веб-сервера, старые убираются после него
     php_apply
     web_apply
+    mail_apply
     node_apply
     GEN_CHANGED=()
     gen_cleanup /etc/php/
@@ -169,6 +176,7 @@ deploy() {
     fw_deploy
     ssl_deploy
     [[ $SSL_CHANGED == no ]] || configs_deploy
+    mail_deploy
     cms_deploy
     [[ $CMS_CHANGED == no ]] || configs_deploy   # задания планировщика
     f2b_deploy

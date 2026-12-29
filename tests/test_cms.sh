@@ -63,7 +63,7 @@ t_c_validation() {
     no --yes site add a.ru --profile joomla --db mariadb --install-cms --cms-email bad; has "e-mail"
     no --yes site add a.ru --profile joomla --db mariadb --install-cms --cms-lang de; has "ru или en"
     ok --yes site add a.ru --profile joomla --db mariadb --install-cms; ok site show a.ru; has "cms_user = siteadmin"; has "cms_email = admin@a.ru"; has "locked = no"
-    menu 2 b.ru 1 "" да "Моё кафе" "" мусор me@b.ru "" "" нет "" 14; ok site show b.ru; has "cms_title = Моё кафе"; has "cms_email = me@b.ru"; has "install_cms = yes"
+    menu 2 b.ru 1 "" да "Моё кафе" "" мусор me@b.ru "" "" нет "" 15; ok site show b.ru; has "cms_title = Моё кафе"; has "cms_email = me@b.ru"; has "install_cms = yes"
 }
 t_c_drupal() {
     cms drupal; no_leaks; has "Drupal 12.0.1"; has "a.ru/user/login"; hasnt "user/login/"; log '"site_name":"Кафе \"У О'"'"'Нила\" & <Ко>"'; log '"langcode":"ru"'; log 'Drupal\\mysql\\Driver\\Database\\mysql'

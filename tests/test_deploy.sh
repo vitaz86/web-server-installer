@@ -37,7 +37,13 @@ make_stubs() { # один раз на прогон; своё состояние 
           case $p in caddy) mkdir -p "$F/etc/caddy"; echo stock > "$F/etc/caddy/Caddyfile";;
           apache2) mkdir -p "$F"/etc/apache2/{mods-enabled,sites-available,sites-enabled,conf-enabled}; printf "Listen 80\n<IfModule ssl_module>\n\tListen 443\n</IfModule>\n" > "$F/etc/apache2/ports.conf"
             echo stock > "$F/etc/apache2/sites-available/000-default.conf"; ln -s ../sites-available/000-default.conf "$F/etc/apache2/sites-enabled/";; esac; done; exit 0'
-    stub systemctl 's=${!#}; [[ $s != ws-app-* ]] || exec "$STUBS/app" "$1" "$s"; case $1 in is-active) [[ -e $F/active.$s ]]; exit;; disable) rm -f "$F/active.$s"; [[ $s != nginx || ! -s $F/real/pid ]] || { kill "$(cat "$F/real/pid")"; while [[ -e $F/real/pid ]]; do sleep 0.05; done; }
+    stub fallocate 'truncate -s "$2" "$3"'
+    stub mkswap '[[ -z ${SWAP_FAIL:-} ]]'
+    stub swapoff '[[ -z ${SWAP_BUSY:-} ]] || { echo "Cannot allocate memory"; exit 1; }; sed -i "\\|^$1 |d" "$F/proc/swaps"'
+    stub systemd-detect-virt '[[ "$*" == *--container* ]] && [[ -n ${CONTAINER:-} ]] || echo kvm; [[ "$*" != *--container* || -n ${CONTAINER:-} ]]'
+    stub stat '[[ "$*" != "-f -c %T"* ]] || { echo "${FS:-ext2/ext3}"; exit; }; exec /usr/bin/stat "$@"'
+    stub fail2ban-client '[[ -z ${F2B_FAIL:-} ]] || { echo "ERROR: jail"; exit 1; }'
+    stub systemctl 's=${!#}; [[ $s != *.swap ]] || { [[ $1 != enable ]] || echo "$F/var/lib/ws/swapfile file 2097148 0 -2" >> "$F/proc/swaps"; exit 0; }; [[ $s != ws-app-* ]] || exec "$STUBS/app" "$1" "$s"; case $1 in is-active) [[ -e $F/active.$s ]]; exit;; disable) rm -f "$F/active.$s"; [[ $s != nginx || ! -s $F/real/pid ]] || { kill "$(cat "$F/real/pid")"; while [[ -e $F/real/pid ]]; do sleep 0.05; done; }
           [[ ! -s $F/web.$s ]] || { kill -9 "$(cat "$F/web.$s")"; rm "$F/web.$s"; };; enable|reload|restart) : > "$F/active.$s"
           if [[ $s =~ ^php(.*)-fpm$ ]]; then rm -f "$F"/run/php/*-${BASH_REMATCH[1]}.sock; for x in $(sed -n "s|^listen = ||p" "$F/etc/php/${BASH_REMATCH[1]}/fpm/pool.d/"*.conf); do : > "$F$x"; done; fi
           [[ $s != nginx ]] || "$F/ngx" reload
@@ -127,6 +133,7 @@ server() { # server [ID ВЕРСИЯ КОДОВОЕ_ИМЯ]
     mkdir -p "$F"/{etc/nginx/{conf.d,sites-enabled,sites-available,snippets},etc/ssh/sshd_config.d,run/{systemd/system,php},proc/net,var/{log/nginx,www},db,users} "$T/bin" "$T/lim"
     printf 'ID=%s\nVERSION_ID="%s"\nVERSION_CODENAME=%s\nPRETTY_NAME="%s %s"\n' "${1:-ubuntu}" "${2:-26.04}" "${3:-resolute}" "${1:-ubuntu}" "${2:-26.04}" > "$F/etc/os-release"
     printf 'MemTotal: 4096000 kB\nSwapTotal: 0 kB\n' > "$F/proc/meminfo"
+    echo "Filename Type Size Used Priority" > "$F/proc/swaps"
     : > "$CALLS"; : > "$F/pkgs"
     ln -s "$STUBS/ngx" "$F/ngx"
     export PATH=$T/bin:$STUBS:$PATH WS_FSROOT=$F WS_SYSROOT=$F

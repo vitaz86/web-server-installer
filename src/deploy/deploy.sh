@@ -41,6 +41,8 @@ deploy_plan() { # что произойдёт на сервере
     if [[ -n $REPLY && $REPLY != "${SRV[web]}" ]]; then warn "${LABEL[$REPLY]} будет остановлен, сайты прервутся на несколько секунд"; fi
     web_notes
     fw_plan
+    f2b_plan
+    swap_plan
     for d in "${SITE_LIST[@]}"; do
         [[ ${SITE[$d/install_cms]} == yes && ${SITE[$d/enabled]} == yes ]] || continue
         [[ -z $FILL || $d != "$DOMAIN" ]] || continue   # CMS придёт вместе с данными
@@ -150,6 +152,7 @@ deploy() {
     mkdir -p "$LOG_DIR"
     : > "$LIB_DIR/pending"
     if [[ -n $FILL ]]; then fill_secrets; secret_set "$DOMAIN" fill pending; fi
+    swap_deploy
     packages_deploy
     head_ "Настройка"
     self_install
@@ -168,6 +171,7 @@ deploy() {
     [[ $SSL_CHANGED == no ]] || configs_deploy
     cms_deploy
     [[ $CMS_CHANGED == no ]] || configs_deploy   # задания планировщика
+    f2b_deploy
     rm -f -- "$LIB_DIR/pending"
     for d in "${SITE_LIST[@]}"; do
         secret_load "$d"

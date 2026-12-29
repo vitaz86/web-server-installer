@@ -42,6 +42,8 @@ packages_missing() { # -> MISSING
     ! any_site install_cms yes || need+=(unzip)
     [[ ${SRV[php]} == none && ${SRV[backup]} == none ]] || need+=(cron)
     [[ ${SRV[firewall]} != ufw ]] || need+=(ufw)
+    # Правила nftables действуют и вместе с ufw
+    [[ ${SRV[fail2ban]} == none ]] || need+=(fail2ban nftables python3-systemd)
     for v in ${SRV[php]//,/ }; do
         [[ $v != none ]] || continue
         need+=("php$v-fpm" "php$v-cli")

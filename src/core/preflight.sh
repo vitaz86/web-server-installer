@@ -40,7 +40,7 @@ check_memory() {
     while read -r k v rest; do
         case $k in MemTotal:) total=$((v / 1024)) ;; SwapTotal:) swap=$((v / 1024)) ;; esac
     done < "$SYSROOT/proc/meminfo"
-    if (( total < 900 && swap < 512 )); then ck_warn "память: $total МБ, swap: $swap МБ. Мало для СУБД и PHP, добавьте swap"
+    if (( total < 900 && swap < 512 )); then ck_warn "память: $total МБ, swap: $swap МБ. Мало для СУБД и PHP, добавьте swap: ws server set --swap auto"
     else ck_ok "память: $total МБ, swap: $swap МБ"; fi
 }
 

@@ -18,6 +18,14 @@ run_cmd() { # run_cmd "что делаем" команда...; вывод - в �
     fi
 }
 
+try_cmd() { # как run_cmd, но сбой не останавливает работу: решает тот, кто вызвал
+    local what=$1 rc=0; shift
+    mkdir -p "$LOG_DIR"
+    printf '%(%F %T)T == %s\n' -1 "$what" >> "$LOG_DIR/deploy.log"
+    ( umask 022; "$@" ) >>"$LOG_DIR/deploy.log" 2>&1 </dev/null || rc=$?
+    return "$rc"
+}
+
 svc_active() { systemctl is-active --quiet "$1"; }
 svc_reload() { # перечитать настройки или запустить
     if svc_active "$1"; then run_cmd "перезагрузка настроек $1" systemctl reload "$1"

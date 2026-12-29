@@ -8,7 +8,7 @@ umask 027
 export LC_ALL=C.UTF-8
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin   # после su в Debian их может не быть
 
-WS_VERSION="0.7.0"
+WS_VERSION="0.8.0"
 PREFIX=${WS_FSROOT:-}   # корень файловой системы: --root DIR (песочница) или WS_FSROOT (тесты)
 SANDBOX=no           # --root: только хранить настройки, сервер не трогать
 DRY_RUN=no
@@ -466,6 +466,14 @@ run_cmd() { # run_cmd "что делаем" команда...; вывод - в �
     fi
 }
 
+try_cmd() { # как run_cmd, но сбой не останавливает работу: решает тот, кто вызвал
+    local what=$1 rc=0; shift
+    mkdir -p "$LOG_DIR"
+    printf '%(%F %T)T == %s\n' -1 "$what" >> "$LOG_DIR/deploy.log"
+    ( umask 022; "$@" ) >>"$LOG_DIR/deploy.log" 2>&1 </dev/null || rc=$?
+    return "$rc"
+}
+
 svc_active() { systemctl is-active --quiet "$1"; }
 svc_reload() { # перечитать настройки или запустить
     if svc_active "$1"; then run_cmd "перезагрузка настроек $1" systemctl reload "$1"
@@ -563,7 +571,7 @@ gen_end() {
 # Все команды работают одинаково: загрузить -> изменить в памяти -> проверить целиком ->
 # показать разницу -> сохранить одной транзакцией. Файлы читаются как данные, не через source.
 
-SRV_KEYS="web db php node email backup firewall"
+SRV_KEYS="web db php node email backup firewall fail2ban swap"
 SITE_KEYS="profile user php node port start db db_name www ssl sftp locked install_cms cms_title cms_user cms_email cms_lang enabled"
 
 declare -A SRV=() SITE=() SITES=()
@@ -661,7 +669,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
             continue
         fi
         [[ -n $section ]] || die "$file:$n: строка вне раздела [server] или [site ...]"
-        [[ $line =~ ^([a-z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || die "$file:$n: ожидается «ключ = значение»: $line"
+        [[ $line =~ ^([a-z][a-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || die "$file:$n: ожидается «ключ = значение»: $line"
         key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
         [[ -n $value ]] || die "$file:$n: пустое значение: $key (для отсутствия укажите none)"
         if [[ $section == server ]]; then
@@ -681,7 +689,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
 server_defaults() {
     SRV[web]=${SRV[web]:-nginx}
     local k
-    for k in db php node email backup firewall; do SRV[$k]=${SRV[$k]:-none}; done
+    for k in db php node email backup firewall fail2ban swap; do SRV[$k]=${SRV[$k]:-none}; done
 }
 
 sorted_sites() { # -> SITE_LIST
@@ -694,7 +702,8 @@ sorted_sites() { # -> SITE_LIST
 server_normalize() {
     local k
     server_defaults
-    SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,}
+    SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,} SRV[fail2ban]=${SRV[fail2ban],,}
+    if [[ ${SRV[swap],,} == @(auto|none) ]]; then SRV[swap]=${SRV[swap],,}; else SRV[swap]=${SRV[swap]^^}; fi
     for k in db php node; do norm_list "${SRV[$k],,}"; SRV[$k]=$REPLY; done
     norm_email "${SRV[email]}" || die "исправьте e-mail"
     SRV[email]=$REPLY
@@ -825,6 +834,10 @@ validate_all() {
         bad "MariaDB и MySQL нельзя поставить вместе: у них общие каталоги и порт"
     fi
     [[ ${SRV[firewall]} == none || ${SRV[firewall]} == ufw ]] || bad "файрвол (firewall): ufw или none"
+    [[ ${SRV[fail2ban]} == @(none|ssh|all) ]] || bad "защита от подбора паролей (fail2ban): ssh, all или none"
+    if [[ ${SRV[swap]} != @(none|auto) ]]; then
+        if ! swap_size_mb "${SRV[swap]}" || (( REPLY < 256 || REPLY > 65536 )); then bad "подкачка (swap): auto, none или размер от 256M до 64G, например 2G"; fi
+    fi
     [[ ${SRV[backup]} == none || ( ${SRV[backup]} =~ ^[1-9][0-9]{0,2}$ && ${SRV[backup]} -le 365 ) ]] || bad "ночные копии (backup): сколько хранить, от 1 до 365, или none"
     for v in ${SRV[php]//,/ }; do check_version PHP "$v" "${ORIG_SRV[php]:-none}"; done
     for v in ${SRV[node]//,/ }; do check_version Node.js "$v" "${ORIG_SRV[node]:-none}"; done
@@ -1054,7 +1067,7 @@ check_memory() {
     while read -r k v rest; do
         case $k in MemTotal:) total=$((v / 1024)) ;; SwapTotal:) swap=$((v / 1024)) ;; esac
     done < "$SYSROOT/proc/meminfo"
-    if (( total < 900 && swap < 512 )); then ck_warn "память: $total МБ, swap: $swap МБ. Мало для СУБД и PHP, добавьте swap"
+    if (( total < 900 && swap < 512 )); then ck_warn "память: $total МБ, swap: $swap МБ. Мало для СУБД и PHP, добавьте swap: ws server set --swap auto"
     else ck_ok "память: $total МБ, swap: $swap МБ"; fi
 }
 
@@ -3141,6 +3154,8 @@ deploy_plan() { # что произойдёт на сервере
     if [[ -n $REPLY && $REPLY != "${SRV[web]}" ]]; then warn "${LABEL[$REPLY]} будет остановлен, сайты прервутся на несколько секунд"; fi
     web_notes
     fw_plan
+    f2b_plan
+    swap_plan
     for d in "${SITE_LIST[@]}"; do
         [[ ${SITE[$d/install_cms]} == yes && ${SITE[$d/enabled]} == yes ]] || continue
         [[ -z $FILL || $d != "$DOMAIN" ]] || continue   # CMS придёт вместе с данными
@@ -3250,6 +3265,7 @@ deploy() {
     mkdir -p "$LOG_DIR"
     : > "$LIB_DIR/pending"
     if [[ -n $FILL ]]; then fill_secrets; secret_set "$DOMAIN" fill pending; fi
+    swap_deploy
     packages_deploy
     head_ "Настройка"
     self_install
@@ -3268,6 +3284,7 @@ deploy() {
     [[ $SSL_CHANGED == no ]] || configs_deploy
     cms_deploy
     [[ $CMS_CHANGED == no ]] || configs_deploy   # задания планировщика
+    f2b_deploy
     rm -f -- "$LIB_DIR/pending"
     for d in "${SITE_LIST[@]}"; do
         secret_load "$d"
@@ -3283,6 +3300,113 @@ deploy() {
         [[ ${SITE[$d/locked]} == no ]] || note "сайт закрыт паролем до команды: ws site open $d"
         note "пароли: ws site access $d"
     done
+}
+
+# ===== src/deploy/fail2ban.sh =====
+# fail2ban: блокировка адресов, с которых подбирают пароли.
+# ssh - только SSH и SFTP, all - ещё вход на закрытые сайты и в админки, где попытку входа видно по адресу.
+
+F2B_JAIL=/etc/fail2ban/jail.d/ws.conf
+F2B_LOGIN=/etc/fail2ban/filter.d/ws-login.conf
+F2B_AUTH=/etc/fail2ban/filter.d/ws-auth.conf
+
+f2b_logs() { # f2b_logs login|auth: журналы сайтов, по одному в строке
+    local d dir f
+    [[ ${SRV[web]} != none ]] || return 0
+    dir=/var/log/${WEB_SVC[${SRV[web]}]}
+    for d in "${SITE_LIST[@]}"; do
+        [[ ${SITE[$d/enabled]} == yes ]] || continue
+        if [[ $1 == login ]]; then
+            # У Joomla, MODX и PrestaShop вход не отличить от обычной работы в админке
+            case ${PROFILE[${SITE[$d/profile]}/rules]} in wordpress|opencart|drupal) f=$dir/$d.access.log ;; *) continue ;; esac
+        else
+            [[ ${SITE[$d/locked]} == yes && ${SRV[web]} != caddy ]] || continue
+            f=$dir/$d.error.log
+        fi
+        # Без файла журнала fail2ban не запустится, и SSH останется без защиты
+        [[ ! -f $PREFIX$f ]] || printf '%s\n' "$f"
+    done
+}
+
+f2b_section() { # f2b_section ФИЛЬТР ЖУРНАЛЫ
+    printf '\n[%s]\nenabled = true\nfilter = %s\nbackend = polling\nlogpath = %s\nport = http,https\nbanaction = nftables[type=multiport]\nmaxretry = 10\nfindtime = 10m\nbantime = 1h\n' \
+        "$1" "$1" "${2//$'\n'/$'\n'          }"
+}
+
+f2b_jail() {
+    local logs
+    printf '# Создано ws. Свои настройки: /etc/fail2ban/jail.local, они важнее.\n[sshd]\nenabled = true\nbackend = systemd\n'
+    # Порт SSH может быть любым, поэтому адрес блокируется на всех
+    printf 'banaction = nftables[type=allports]\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\nbantime.increment = true\nbantime.maxtime = 1w\n'
+    [[ ${SRV[fail2ban]} == all ]] || return 0
+    logs=$(f2b_logs login); [[ -z $logs ]] || f2b_section ws-login "$logs"
+    logs=$(f2b_logs auth); [[ -z $logs ]] || f2b_section ws-auth "$logs"
+}
+
+f2b_filter_login() {
+    # WordPress: запись, закрытая паролем, отправляется на тот же адрес с action=postpass
+    local url='/+(?:wp-login\.php(?!\?action=postpass)|\S*index\.php\?\S*route=(?:common|account)/login|(?:[a-z-]{2,7}/)?user/login)'
+    printf '# Создано ws. Считаются все попытки входа, удачные тоже.\n[Definition]\n'
+    if [[ ${SRV[web]} == caddy ]]; then
+        # Заголовки запроса идут в строке позже, поэтому подделать адрес через них нельзя
+        printf 'failregex = ^\\{"level":"\\w+",.{0,200}?"request":\\{"remote_ip":"<HOST>","remote_port":"\\d+",(?:"client_ip":"[^"]*",)?"proto":"[^"]*","method":"POST","host":"[^"]*","uri":"%s\n' "$url"
+        printf 'datepattern = "ts":{EPOCH}\n'
+    else printf 'failregex = ^<HOST> \\S+ \\S+ \\[[^\\]]*\\] "POST %s\n' "$url"; fi
+}
+
+f2b_filter_auth() {
+    printf '# Создано ws.\n[Definition]\n'
+    printf 'failregex = ^\\s*\\[error\\] \\d+#\\d+: \\*\\d+ user "[^"]*":? (?:password mismatch|was not found in "[^"]*"), client: <HOST>, server:\n'
+    printf '            ^\\s*\\[[^\\]]*\\]\\s*\\[auth_basic:error\\] \\[pid \\d+(?::tid \\d+)?\\] \\[client <HOST>(?::\\d+)?\\] AH0161[78]: \n'
+}
+
+f2b_put() { # f2b_put ПУТЬ СОДЕРЖИМОЕ (пусто - удалить); прежнее запоминается
+    local full=$PREFIX$1 old=""
+    if [[ -f $full ]]; then read_file "$full"; old=$REPLY; fi
+    [[ $old != "${2:+$2$'\n'}" ]] || return 0
+    F2B_OLD[$1]=$old F2B_CHANGED=yes
+    f2b_write "$full" "${2:+$2$'\n'}"
+}
+f2b_write() {
+    if [[ -z $2 ]]; then rm -f -- "$1"; return 0; fi
+    mkdir -p "${1%/*}"
+    printf '%s' "$2" > "$1.ws-new"; chmod 644 "$1.ws-new"; mv -f -- "$1.ws-new" "$1"
+}
+
+f2b_plan() {
+    [[ ${ORIG_SRV[fail2ban]:-none} != "${SRV[fail2ban]}" ]] || return 0
+    case ${SRV[fail2ban]} in
+        none) note "fail2ban останется установленным с настройками системы. Выключить: systemctl disable --now fail2ban" ;;
+        ssh) say "  fail2ban: 5 неверных паролей SSH или SFTP за 10 минут - блокировка адреса на час, дальше дольше" ;;
+        all)
+            say "  fail2ban: блокировка за подбор паролей SSH, SFTP, закрытых сайтов и входа в WordPress, OpenCart и Drupal"
+            warn "если сайты работают через Cloudflare или другой прокси, выберите fail2ban = ssh: иначе заблокируется сам прокси" ;;
+    esac
+}
+
+f2b_deploy() { # после веб-сервера: журналы сайтов уже созданы
+    local text p
+    declare -gA F2B_OLD=()
+    F2B_CHANGED=no
+    command -v fail2ban-client >/dev/null || return 0
+    if [[ ${SRV[fail2ban]} == none ]]; then
+        for p in "$F2B_JAIL" "$F2B_LOGIN" "$F2B_AUTH"; do f2b_put "$p" ""; done
+    else
+        text=$(f2b_jail); f2b_put "$F2B_JAIL" "$text"
+        text=""; [[ ${SRV[fail2ban]} != all ]] || text=$(f2b_filter_login); f2b_put "$F2B_LOGIN" "$text"
+        text=""; [[ ${SRV[fail2ban]} != all ]] || text=$(f2b_filter_auth); f2b_put "$F2B_AUTH" "$text"
+    fi
+    if [[ $F2B_CHANGED == no ]] && { [[ ${SRV[fail2ban]} == none ]] || svc_active fail2ban; }; then return 0; fi
+    if [[ ${SRV[fail2ban]} == none ]] && ! svc_active fail2ban; then return 0; fi
+    # Блокировки хранятся в базе fail2ban и перезапуск переживают
+    if try_cmd "проверка fail2ban" fail2ban-client -t && try_cmd "автозапуск fail2ban" systemctl enable fail2ban \
+        && try_cmd "перезапуск fail2ban" systemctl restart fail2ban; then
+        [[ ${SRV[fail2ban]} == none ]] || say "fail2ban работает"
+        return 0
+    fi
+    for p in "${!F2B_OLD[@]}"; do f2b_write "$PREFIX$p" "${F2B_OLD[$p]}"; done
+    try_cmd "перезапуск fail2ban" systemctl restart fail2ban || true
+    warn "fail2ban не принял настройки, возвращены прежние. Подробности: $LOG_DIR/deploy.log"
 }
 
 # ===== src/deploy/firewall.sh =====
@@ -3908,6 +4032,8 @@ packages_missing() { # -> MISSING
     ! any_site install_cms yes || need+=(unzip)
     [[ ${SRV[php]} == none && ${SRV[backup]} == none ]] || need+=(cron)
     [[ ${SRV[firewall]} != ufw ]] || need+=(ufw)
+    # Правила nftables действуют и вместе с ufw
+    [[ ${SRV[fail2ban]} == none ]] || need+=(fail2ban nftables python3-systemd)
     for v in ${SRV[php]//,/ }; do
         [[ $v != none ]] || continue
         need+=("php$v-fpm" "php$v-cli")
@@ -4296,6 +4422,118 @@ ssl_status() {
     done
 }
 
+# ===== src/deploy/swap.sh =====
+# Файл подкачки. Включается своей службой systemd, /etc/fstab не меняется:
+# ошибка в нём может помешать серверу загрузиться.
+
+SWAP_UNIT=var-lib-ws-swapfile.swap   # имя обязано совпадать с путём /var/lib/ws/swapfile
+
+swap_size_mb() { # 2G или 512M -> REPLY в МБ
+    [[ $1 =~ ^([1-9][0-9]{0,5})([GM])$ ]] || return 1
+    REPLY=${BASH_REMATCH[1]}
+    [[ ${BASH_REMATCH[2]} == M ]] || REPLY=$((REPLY * 1024))
+}
+
+swap_have() { # размер нашего файла в МБ, 0 - нет -> REPLY
+    REPLY=0
+    [[ ! -f $LIB_DIR/swapfile ]] || REPLY=$(( $(stat -c %s -- "$LIB_DIR/swapfile") / 1048576 ))
+}
+swap_on() { grep -q "^$LIB_DIR/swapfile[[:space:]]" "$SYSROOT/proc/swaps" 2>/dev/null; }
+swap_other() { # подкачка, созданная не ws, в МБ -> REPLY
+    REPLY=$(awk -v f="$LIB_DIR/swapfile" 'NR > 1 && $1 != f { s += $3 } END { print int(s / 1024) }' "$SYSROOT/proc/swaps" 2>/dev/null) || REPLY=0
+}
+swap_free() { # свободное место там, где будет файл -> REPLY
+    local dir=$LIB_DIR
+    while [[ ! -d $dir ]]; do dir=${dir%/*}; dir=${dir:-/}; done
+    REPLY=$(df -Pm "$dir" | awk 'NR == 2 { print $4 }')
+}
+
+swap_want() { # нужный размер в МБ -> REPLY
+    local have
+    case ${SRV[swap]} in
+        none) REPLY=0 ;;
+        auto)
+            swap_have; have=$REPLY
+            (( have == 0 )) || return 0
+            swap_other
+            if (( REPLY > 0 )); then REPLY=0; return 0; fi
+            swap_free
+            # Диск важнее: заполненный остановит базы и сайты
+            if (( REPLY >= 8192 )); then REPLY=2048; elif (( REPLY >= 4096 )); then REPLY=1024; else REPLY=0; fi ;;
+        *) swap_size_mb "${SRV[swap]}" ;;
+    esac
+}
+
+swap_plan() { # до подтверждения
+    local want have
+    swap_have; have=$REPLY
+    swap_want; want=$REPLY
+    if (( want == have )); then
+        [[ ${SRV[swap]} != auto || $want != 0 ]] || { swap_other; if (( REPLY )); then note "Подкачка уже есть ($REPLY МБ), файл swap не нужен"; else warn "мало места на диске, файл подкачки не будет создан"; fi; }
+        return 0
+    fi
+    if (( want )); then say "  файл подкачки (swap): $want МБ в /var/lib/ws/swapfile"; else say "  файл подкачки (swap) будет отключён и удалён"; fi
+}
+
+swap_remove() {
+    local unit=$PREFIX/etc/systemd/system/$SWAP_UNIT
+    # Не хватит памяти - ядро откажет, и подкачка останется как была
+    if swap_on && ! try_cmd "отключение подкачки" swapoff "$LIB_DIR/swapfile"; then
+        warn "подкачка сейчас занята, отключить её нельзя: не хватит памяти. Повторите позже: ws deploy"
+        return 1
+    fi
+    if [[ -f $unit ]]; then
+        try_cmd "отключение службы подкачки" systemctl disable "$SWAP_UNIT" || true
+        rm -f -- "$unit"
+        try_cmd "список служб" systemctl daemon-reload || true
+    fi
+    rm -f -- "${LIB_DIR:?}/swapfile"
+}
+
+swap_deploy() { # до установки пакетов: на маленьком сервере им самим не хватает памяти
+    local want have file=$LIB_DIR/swapfile
+    swap_have; have=$REPLY
+    swap_want; want=$REPLY
+    if (( want == 0 && have == 0 )); then return 0; fi
+    if (( want == have )) && swap_on; then return 0; fi
+    head_ "Подкачка (swap)"
+    if (( want == 0 )); then
+        if swap_remove; then say "Файл подкачки удалён"; fi
+        return 0
+    fi
+    if systemd-detect-virt --container --quiet >/dev/null 2>&1; then
+        warn "сервер работает в контейнере, подкачкой управляет хостер. Файл не создан"; return 0
+    fi
+    case $(stat -f -c %T -- "$LIB_DIR") in
+        ext2/ext3|xfs) ;;
+        *) warn "файл подкачки поддерживается только на ext4 и xfs, здесь $(stat -f -c %T -- "$LIB_DIR"). Не создан"; return 0 ;;
+    esac
+    swap_free
+    if (( REPLY + have < want + 1024 )); then
+        warn "на диске свободно $REPLY МБ, для подкачки $want МБ этого мало. Не создана"; return 0
+    fi
+    if (( want != have )); then
+        (( have == 0 )) || swap_remove || return 0
+        rm -f -- "$file"
+        ( umask 077; : > "$file" )   # в подкачку попадает память всех программ
+    fi
+    # shellcheck disable=SC2015
+    if { (( want == have )) || { try_cmd "место под подкачку" fallocate -l "${want}M" "$file" && try_cmd "разметка подкачки" mkswap "$file"; }; } \
+        && swap_unit && try_cmd "список служб" systemctl daemon-reload \
+        && try_cmd "включение подкачки" systemctl enable --now "$SWAP_UNIT"; then
+        say "Файл подкачки включён: $want МБ"
+    else
+        swap_remove || true
+        warn "включить подкачку не удалось, сервер работает без неё. Подробности: $LOG_DIR/deploy.log"
+    fi
+}
+
+swap_unit() {
+    mkdir -p "$PREFIX/etc/systemd/system"
+    printf '# Создано ws.\n[Unit]\nDescription=ws swap file\n\n[Swap]\nWhat=/var/lib/ws/swapfile\n\n[Install]\nWantedBy=swap.target\n' > "$PREFIX/etc/systemd/system/$SWAP_UNIT"
+    chmod 644 "$PREFIX/etc/systemd/system/$SWAP_UNIT"
+}
+
 # ===== src/deploy/web.sh =====
 # Общее для веб-серверов: выбор, смена одного на другой, проверка ответа.
 #
@@ -4551,7 +4789,10 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws server set [--web nginx|apache|caddy] [--db СПИСОК] [--php СПИСОК] [--node СПИСОК] [--email E]
                 [--backup ЧИСЛО|none]   ночные копии всех сайтов, сколько хранить
                 [--firewall ufw|none]   файрвол: открыты только SSH, 80 и 443
+                [--fail2ban ssh|all|none]   блокировать подбор паролей: SSH или ещё и вход на сайты
+                [--swap auto|2G|none]   файл подкачки
   ws profiles                 типы сайтов и требования
+  ws info                     сведения о сервере: ОС, процессор, память, диски, сеть, программы
   ws check                    проверка системы, ничего не меняет
   ws export                   все настройки одним файлом
   ws apply ФАЙЛ               применить настройки из файла
@@ -4804,7 +5045,7 @@ cmd_server() {
             (( $# )) || die "укажите, что изменить"
             while (( $# )); do
                 case $1 in
-                    --web|--db|--php|--node|--email|--backup|--firewall) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
+                    --web|--db|--php|--node|--email|--backup|--firewall|--fail2ban|--swap) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
                     *) die "неизвестный параметр: $1" ;;
                 esac
             done
@@ -5085,6 +5326,18 @@ doc_firewall() {
     else doc_warn "файрвол на сервере не включён" "ws server set --firewall ufw, если порты не закрыты у хостера"; fi
 }
 
+doc_guard() { # подкачка и защита от подбора паролей
+    local total
+    if [[ ${SRV[fail2ban]} != none ]]; then doc_service fail2ban "fail2ban"
+    elif ! svc_active fail2ban; then doc_warn "подбор паролей SSH не блокируется" "ws server set --fail2ban ssh"; fi
+    swap_have
+    if (( REPLY > 0 )) && ! swap_on; then doc_bad "файл подкачки не включён" "ws deploy"; return 0; fi
+    swap_other
+    if (( REPLY > 0 )) || swap_on; then return 0; fi
+    total=$(awk '$1 == "MemTotal:" { print int($2 / 1024) }' "$SYSROOT/proc/meminfo" 2>/dev/null) || total=0
+    if (( ${total:-0} > 0 && total < 3900 )); then doc_warn "нет подкачки: при нехватке памяти ядро остановит базу или PHP" "ws server set --swap auto"; fi
+}
+
 cmd_doctor() {
     local d
     state_load
@@ -5092,7 +5345,7 @@ cmd_doctor() {
     on_server
     sorted_sites
     head_ "Настройки и службы"
-    doc_state; doc_services; doc_exposed; doc_firewall
+    doc_state; doc_services; doc_exposed; doc_firewall; doc_guard
     head_ "Сайты"
     (( ${#SITE_LIST[@]} )) || say "  сайтов нет"
     for d in "${SITE_LIST[@]}"; do
@@ -5107,6 +5360,147 @@ cmd_doctor() {
     say "Неполадок нет, предупреждений: $DOC_WARN"
 }
 
+# ===== src/cmd/info.sh =====
+# ws info: что за сервер и сколько у него ресурсов. Ничего не меняет, root и настройки ws не нужны.
+
+INFO_TIPS=()
+inf() { local n=$((22 - ${#1})); printf '  %s%*s %s\n' "$1" "$(( n > 0 ? n : 0 ))" "" "$2"; }   # printf считает байты, а не буквы
+tip() { INFO_TIPS+=("$1"); }
+size_mb() { # МБ -> «1.9 ГБ»
+    local x
+    if (( $1 < 1024 )); then REPLY="$1 МБ"; else x=$(( $1 * 10 / 1024 )); REPLY="$((x / 10)).$((x % 10)) ГБ"; fi
+}
+
+info_system() {
+    local v new f s
+    head_ "Система"
+    v=$(os_field PRETTY_NAME); inf "ОС" "${v:-не определена}"
+    v=$(uname -r); inf "Ядро" "$v ($(uname -m))"
+    # Самое новое из установленных ядер начнёт работать только после перезагрузки
+    new=$(for f in "$SYSROOT"/boot/vmlinuz-*; do [[ ! -f $f ]] || printf '%s\n' "${f##*/vmlinuz-}"; done | sort -V | tail -n 1)
+    if [[ -n $new && $new != "$v" && $(printf '%s\n%s\n' "$v" "$new" | sort -V | tail -n 1) == "$new" ]]; then tip "установлено более новое ядро $new, для него нужна перезагрузка"; fi
+    v=$(systemd-detect-virt 2>/dev/null) || true
+    case $v in none) v="нет, физический сервер" ;; "") v="не определена" ;; esac
+    inf "Виртуализация" "$v"
+    inf "Имя сервера" "$(uname -n)"
+    if [[ -r $SYSROOT/proc/uptime ]] && read -r s v < "$SYSROOT/proc/uptime"; then s=${s%%.*}; inf "Работает без перерыва" "$((s / 86400)) дн. $((s % 86400 / 3600)) ч."; fi
+    v=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) || v=""
+    case $v in yes) s=", сверено с сетью" ;; no) s=", не сверено с сетью"; tip "время не сверяется с сетью, это мешает SSL и входу с кодами: timedatectl set-ntp true" ;; *) s="" ;; esac
+    inf "Время" "$(date '+%d.%m.%Y %H:%M %Z')$s"
+}
+
+cpu_sample() { local x; read -r x CPU_U CPU_N CPU_S CPU_I CPU_W CPU_Q CPU_SQ CPU_ST x < "$SYSROOT/proc/stat"; }
+
+info_cpu() {
+    local model n one five fifteen rest total busy u w st
+    head_ "Процессор"
+    model=$(sed -n 's/^model name[[:space:]]*: //p' "$SYSROOT/proc/cpuinfo" 2>/dev/null | head -n 1) || model=""
+    [[ -n $model ]] || model=$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1) || model=""
+    n=$(nproc)
+    inf "Модель" "${model:-не определена}"
+    inf "Ядер" "$n"
+    if [[ -r $SYSROOT/proc/loadavg ]] && read -r one five fifteen rest < "$SYSROOT/proc/loadavg"; then
+        inf "Средняя нагрузка" "$one за 1 мин, $five за 5 мин, $fifteen за 15 мин (предел без очереди: $n)"
+        rest=${fifteen/./}; if (( 10#$rest > n * 150 )); then tip "процессор перегружен последние 15 минут. Чем занят: top"; fi
+    fi
+    [[ -r $SYSROOT/proc/stat ]] || return 0
+    cpu_sample; u=$((CPU_U + CPU_N + CPU_S + CPU_Q + CPU_SQ)) w=$CPU_W st=${CPU_ST:-0} total=$((CPU_U + CPU_N + CPU_S + CPU_Q + CPU_SQ + CPU_I + CPU_W + ${CPU_ST:-0}))
+    sleep 1
+    cpu_sample; busy=$((CPU_U + CPU_N + CPU_S + CPU_Q + CPU_SQ - u)) w=$((CPU_W - w)) st=$((${CPU_ST:-0} - st))
+    total=$((CPU_U + CPU_N + CPU_S + CPU_Q + CPU_SQ + CPU_I + CPU_W + ${CPU_ST:-0} - total))
+    (( total > 0 )) || return 0
+    inf "Занят сейчас" "$((busy * 100 / total))%, ожидание диска $((w * 100 / total))%, отнято соседями $((st * 100 / total))%"
+    if (( st * 100 / total >= 10 )); then tip "хостер отдаёт процессорное время другим клиентам ($((st * 100 / total))%). Если так постоянно, пишите в поддержку"; fi
+    if (( w * 100 / total >= 25 )); then tip "сервер ждёт диск. Кто его загружает: iotop"; fi
+}
+
+info_memory() {
+    local k v rest total=0 avail=0 stotal=0 sfree=0 a b
+    head_ "Память"
+    [[ -r $SYSROOT/proc/meminfo ]] || { inf "ОЗУ" "не определено"; return 0; }
+    while read -r k v rest; do
+        case $k in MemTotal:) total=$((v / 1024)) ;; MemFree:) avail=$((v / 1024)) ;; MemAvailable:) avail=$((v / 1024)) ;; SwapTotal:) stotal=$((v / 1024)) ;; SwapFree:) sfree=$((v / 1024)) ;; esac
+    done < "$SYSROOT/proc/meminfo"
+    size_mb "$total"; a=$REPLY; size_mb "$avail"; b=$REPLY
+    (( total > 0 )) || total=1
+    inf "ОЗУ" "всего $a, доступно $b ($((avail * 100 / total))%)"
+    if (( avail > 0 && avail * 100 / total < 10 )); then tip "почти вся память занята"; fi
+    if (( stotal )); then
+        size_mb "$stotal"; a=$REPLY; size_mb "$((stotal - sfree))"
+        inf "Подкачка (swap)" "всего $a, занято $REPLY"
+        if (( (stotal - sfree) * 100 / stotal >= 60 )); then tip "подкачка занята больше чем на 60%: серверу не хватает памяти"; fi
+    else
+        inf "Подкачка (swap)" "нет"
+        if (( total < 3900 )); then tip "нет подкачки: при нехватке памяти ядро остановит базу или PHP. Добавить: ws server set --swap auto"; fi
+    fi
+    v=$(ps -eo rss=,comm= 2>/dev/null | awk '{ r = $1; $1 = ""; m[$0] += r } END { for (n in m) printf "%d%s\n", m[n] / 1024, n }' | sort -rn | head -n 5 \
+        | awk '{ v = $1; $1 = ""; printf "%s%s %d МБ", (NR > 1 ? ", " : ""), substr($0, 2), v }') || v=""
+    [[ -z $v ]] || inf "Больше всего занимают" "$v"
+    v=$(journalctl -k -q --no-pager --since "-7 days" 2>/dev/null | grep -c 'Out of memory: Killed') || true
+    if [[ $v =~ ^[1-9] ]]; then tip "за 7 дней ядро останавливало программы из-за нехватки памяти, раз: $v. Какие: journalctl -k | grep 'Out of memory'"; fi
+}
+
+info_disks() {
+    local name size rota type fs total used avail pct mnt ip seen=" "
+    head_ "Диски"
+    while read -r name size rota type; do
+        [[ $type == disk && $name != @(loop|ram|zram|fd|sr)* ]] || continue
+        size_mb $((size / 1048576))
+        # На VPS признак SSD задаёт гипервизор, поэтому он может быть неверным
+        inf "$name" "$REPLY, $([[ $rota == 0 ]] && echo SSD || echo 'HDD или не указано')"
+    done < <(lsblk -dnbo NAME,SIZE,ROTA,TYPE 2>/dev/null || true)
+    while read -r fs type total used avail pct mnt; do
+        [[ $type =~ ^(ext[234]|xfs|btrfs|zfs|f2fs|overlay|vfat|wslfs)$ && $total =~ ^[0-9]+$ && $seen != *" $fs "* ]] || continue
+        seen+="$fs "; pct=${pct%\%}
+        size_mb "$total"; total=$REPLY; size_mb "$avail"
+        ip=$(df -Pi "$mnt" 2>/dev/null | awk 'NR == 2 { sub(/%/, "", $5); print $5 }') || ip=""
+        inf "$mnt" "$type, всего $total, свободно $REPLY, занято $pct%$([[ ! $ip =~ ^[0-9]+$ ]] || echo ", индексных узлов $ip%")"
+        if (( pct >= 85 )); then tip "раздел $mnt заполнен на $pct%. Что занимает место: du -xhd1 $mnt | sort -h"; fi
+        if [[ $ip =~ ^[0-9]+$ ]] && (( ip >= 85 )); then tip "на $mnt заканчиваются индексные узлы ($ip%): слишком много мелких файлов"; fi
+    done < <(df -PTm 2>/dev/null | tail -n +2)
+}
+
+info_network() {
+    local v proto p name out=""
+    head_ "Сеть"
+    v=$(ip -o addr show scope global 2>/dev/null | awk '$4 !~ /^127\./ { print $4 }' | cut -d/ -f1 | paste -sd' ') || v=""
+    inf "Адреса" "${v:-не определены}"
+    if ! command -v ss >/dev/null; then return 0; fi
+    for proto in t u; do
+        while read -r p name; do
+            [[ -n $p ]] || continue
+            out+="${out:+, }$p/$([[ $proto == t ]] && echo tcp || echo udp)"; [[ $name == "?" ]] || out+=" ($name)"
+        done < <(listen_ports "$proto")
+    done
+    inf "Слушают снаружи" "${out:-ничего}"
+    if ufw_active 2>/dev/null; then v="ufw включён, закрыто всё, что не разрешено"; else fw_other 2>/dev/null; v=${REPLY:-не включён}; fi
+    inf "Файрвол" "$v"
+}
+
+info_software() {
+    local v name ver rest
+    head_ "Программы"
+    v=$(dpkg-query -W -f '${Package} ${Version} ${db:Status-Status}\n' nginx apache2 caddy mariadb-server mysql-server postgresql 'php*-fpm' fail2ban ufw certbot docker-ce docker.io 2>/dev/null) || true
+    while read -r name ver rest; do
+        [[ $rest == installed ]] || continue
+        ver=${ver#*:}; inf "$name" "${ver%%[-+~]*}"
+    done <<<"$v"
+    for v in "$PREFIX"/opt/node/*/bin/node; do [[ ! -x $v ]] || { v=${v%/bin/node}; inf "node" "${v##*/}"; }; done
+    v=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{ print $1 }' | paste -sd' ') || v=""
+    [[ -z $v ]] || tip "не работают службы: $v. Причина: systemctl status ИМЯ"
+    [[ ! -e $SYSROOT/run/reboot-required ]] || tip "для обновлений нужна перезагрузка"
+}
+
+cmd_info() {
+    local t
+    state_load
+    info_system; info_cpu; info_memory; info_disks; info_network; info_software
+    head_ "На что обратить внимание"
+    (( ${#INFO_TIPS[@]} )) || say "  замечаний нет"
+    for t in "${INFO_TIPS[@]}"; do printf '  %s!%s  %s\n' "$C_YEL" "$C_OFF" "$t"; done
+    note "Сайты, сертификаты и копии проверяет ws doctor"
+}
+
 # ===== src/cmd/menu.sh =====
 # Меню и мастер первого запуска.
 
@@ -5119,7 +5513,7 @@ check_cms_user() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,19}$ ]] || { err "3-20 
 check_cms_email() { norm_email "$1" && [[ $REPLY != none ]] || { warn "нужен e-mail"; return 1; }; }
 
 wizard_server() {
-    local web=${SRV[web]} db pg fw
+    local web=${SRV[web]} db pg fw f2b swap
     local -a items
     # Предлагаем только то, что эта версия умеет устанавливать
     if [[ $READY_WEB == *,* ]]; then
@@ -5146,6 +5540,16 @@ wizard_server() {
     if [[ $pg == yes ]]; then server_add_item db postgresql; fi
     ask_yesno fw "Включить файрвол ufw? Снаружи останутся SSH, 80 и 443" "$([[ ${SRV[firewall]} == none ]] && state_exists && echo no || echo yes)"
     if [[ $fw == yes ]]; then SRV[firewall]=ufw; else SRV[firewall]=none; fi
+    f2b=${SRV[fail2ban]}
+    if [[ $f2b == none ]] && ! state_exists; then f2b=ssh; fi
+    choose f2b "Блокировать подбор паролей (fail2ban)?" "$f2b" "ssh|SSH и SFTP" "all|ещё и вход на сайты (не для Cloudflare)" "none|не нужно"
+    SRV[fail2ban]=$f2b
+    swap_other
+    ask_yesno swap "Создать файл подкачки (swap)? Сейчас подкачки $REPLY МБ" "$([[ ${SRV[swap]} == none ]] && { state_exists || (( REPLY > 0 )); } && echo no || echo yes)"
+    if [[ $swap == no ]]; then SRV[swap]=none; elif [[ ${SRV[swap]} == none ]]; then
+        # Явная просьба при уже имеющейся подкачке: auto её бы не создал
+        if (( $(swap_other; echo "$REPLY") > 0 )); then SRV[swap]=2G; else SRV[swap]=auto; fi
+    fi
 }
 
 wizard_php() { # wizard_php ПРОФИЛЬ ТЕКУЩАЯ -> CHOICE
@@ -5328,7 +5732,7 @@ menu() {
         choose a "ws $WS_VERSION" "" "list|Сайты: список" "add|Сайты: добавить" "edit|Сайты: изменить или убрать" \
             "server|Компоненты сервера" "ssl|SSL: сертификаты и сроки" "backup|Резервные копии и клонирование" "app|Приложения Node.js" \
             "doctor|Диагностика: найти неполадки" "deploy|Применить настройки заново" "check|Проверка системы" "export|Показать все настройки" \
-            "history|История изменений" "rollback|Отменить последнее изменение" "exit|Выход"
+            "history|История изменений" "rollback|Отменить последнее изменение" "info|Сведения о сервере и ресурсы" "exit|Выход"
         case $a in
             list) run_isolated cmd_site list ;;
             add) run_isolated act_add_site ;;
@@ -5343,6 +5747,7 @@ menu() {
             export) run_isolated cmd_export ;;
             history) run_isolated cmd_history ;;
             rollback) run_isolated cmd_rollback ;;
+            info) run_isolated cmd_info ;;
             exit) return 0 ;;
         esac
     done
@@ -5400,7 +5805,7 @@ main() {
         restore) cmd_restore "$@" ;;
         db) cmd_password db "$@" ;;
         sftp) cmd_password sftp "$@" ;;
-        profiles|check|doctor|deploy|export|history|rollback)
+        profiles|check|info|doctor|deploy|export|history|rollback)
             (( $# == 0 )) || die "лишний параметр: $1"
             "cmd_$cmd" ;;
         help) usage ;;

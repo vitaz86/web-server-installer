@@ -4,7 +4,7 @@
 # Все команды работают одинаково: загрузить -> изменить в памяти -> проверить целиком ->
 # показать разницу -> сохранить одной транзакцией. Файлы читаются как данные, не через source.
 
-SRV_KEYS="web db php node email backup firewall"
+SRV_KEYS="web db php node email backup firewall fail2ban swap"
 SITE_KEYS="profile user php node port start db db_name www ssl sftp locked install_cms cms_title cms_user cms_email cms_lang enabled"
 
 declare -A SRV=() SITE=() SITES=()
@@ -102,7 +102,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
             continue
         fi
         [[ -n $section ]] || die "$file:$n: строка вне раздела [server] или [site ...]"
-        [[ $line =~ ^([a-z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || die "$file:$n: ожидается «ключ = значение»: $line"
+        [[ $line =~ ^([a-z][a-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || die "$file:$n: ожидается «ключ = значение»: $line"
         key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
         [[ -n $value ]] || die "$file:$n: пустое значение: $key (для отсутствия укажите none)"
         if [[ $section == server ]]; then
@@ -122,7 +122,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
 server_defaults() {
     SRV[web]=${SRV[web]:-nginx}
     local k
-    for k in db php node email backup firewall; do SRV[$k]=${SRV[$k]:-none}; done
+    for k in db php node email backup firewall fail2ban swap; do SRV[$k]=${SRV[$k]:-none}; done
 }
 
 sorted_sites() { # -> SITE_LIST
@@ -135,7 +135,8 @@ sorted_sites() { # -> SITE_LIST
 server_normalize() {
     local k
     server_defaults
-    SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,}
+    SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,} SRV[fail2ban]=${SRV[fail2ban],,}
+    if [[ ${SRV[swap],,} == @(auto|none) ]]; then SRV[swap]=${SRV[swap],,}; else SRV[swap]=${SRV[swap]^^}; fi
     for k in db php node; do norm_list "${SRV[$k],,}"; SRV[$k]=$REPLY; done
     norm_email "${SRV[email]}" || die "исправьте e-mail"
     SRV[email]=$REPLY
@@ -266,6 +267,10 @@ validate_all() {
         bad "MariaDB и MySQL нельзя поставить вместе: у них общие каталоги и порт"
     fi
     [[ ${SRV[firewall]} == none || ${SRV[firewall]} == ufw ]] || bad "файрвол (firewall): ufw или none"
+    [[ ${SRV[fail2ban]} == @(none|ssh|all) ]] || bad "защита от подбора паролей (fail2ban): ssh, all или none"
+    if [[ ${SRV[swap]} != @(none|auto) ]]; then
+        if ! swap_size_mb "${SRV[swap]}" || (( REPLY < 256 || REPLY > 65536 )); then bad "подкачка (swap): auto, none или размер от 256M до 64G, например 2G"; fi
+    fi
     [[ ${SRV[backup]} == none || ( ${SRV[backup]} =~ ^[1-9][0-9]{0,2}$ && ${SRV[backup]} -le 365 ) ]] || bad "ночные копии (backup): сколько хранить, от 1 до 365, или none"
     for v in ${SRV[php]//,/ }; do check_version PHP "$v" "${ORIG_SRV[php]:-none}"; done
     for v in ${SRV[node]//,/ }; do check_version Node.js "$v" "${ORIG_SRV[node]:-none}"; done

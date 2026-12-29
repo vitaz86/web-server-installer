@@ -10,7 +10,7 @@ check_cms_user() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,19}$ ]] || { err "3-20 
 check_cms_email() { norm_email "$1" && [[ $REPLY != none ]] || { warn "нужен e-mail"; return 1; }; }
 
 wizard_server() {
-    local web=${SRV[web]} db pg fw
+    local web=${SRV[web]} db pg fw f2b swap
     local -a items
     # Предлагаем только то, что эта версия умеет устанавливать
     if [[ $READY_WEB == *,* ]]; then
@@ -37,6 +37,16 @@ wizard_server() {
     if [[ $pg == yes ]]; then server_add_item db postgresql; fi
     ask_yesno fw "Включить файрвол ufw? Снаружи останутся SSH, 80 и 443" "$([[ ${SRV[firewall]} == none ]] && state_exists && echo no || echo yes)"
     if [[ $fw == yes ]]; then SRV[firewall]=ufw; else SRV[firewall]=none; fi
+    f2b=${SRV[fail2ban]}
+    if [[ $f2b == none ]] && ! state_exists; then f2b=ssh; fi
+    choose f2b "Блокировать подбор паролей (fail2ban)?" "$f2b" "ssh|SSH и SFTP" "all|ещё и вход на сайты (не для Cloudflare)" "none|не нужно"
+    SRV[fail2ban]=$f2b
+    swap_other
+    ask_yesno swap "Создать файл подкачки (swap)? Сейчас подкачки $REPLY МБ" "$([[ ${SRV[swap]} == none ]] && { state_exists || (( REPLY > 0 )); } && echo no || echo yes)"
+    if [[ $swap == no ]]; then SRV[swap]=none; elif [[ ${SRV[swap]} == none ]]; then
+        # Явная просьба при уже имеющейся подкачке: auto её бы не создал
+        if (( $(swap_other; echo "$REPLY") > 0 )); then SRV[swap]=2G; else SRV[swap]=auto; fi
+    fi
 }
 
 wizard_php() { # wizard_php ПРОФИЛЬ ТЕКУЩАЯ -> CHOICE
@@ -219,7 +229,7 @@ menu() {
         choose a "ws $WS_VERSION" "" "list|Сайты: список" "add|Сайты: добавить" "edit|Сайты: изменить или убрать" \
             "server|Компоненты сервера" "ssl|SSL: сертификаты и сроки" "backup|Резервные копии и клонирование" "app|Приложения Node.js" \
             "doctor|Диагностика: найти неполадки" "deploy|Применить настройки заново" "check|Проверка системы" "export|Показать все настройки" \
-            "history|История изменений" "rollback|Отменить последнее изменение" "exit|Выход"
+            "history|История изменений" "rollback|Отменить последнее изменение" "info|Сведения о сервере и ресурсы" "exit|Выход"
         case $a in
             list) run_isolated cmd_site list ;;
             add) run_isolated act_add_site ;;
@@ -234,6 +244,7 @@ menu() {
             export) run_isolated cmd_export ;;
             history) run_isolated cmd_history ;;
             rollback) run_isolated cmd_rollback ;;
+            info) run_isolated cmd_info ;;
             exit) return 0 ;;
         esac
     done

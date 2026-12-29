@@ -50,7 +50,7 @@ main() {
         restore) cmd_restore "$@" ;;
         db) cmd_password db "$@" ;;
         sftp) cmd_password sftp "$@" ;;
-        profiles|check|doctor|deploy|export|history|rollback)
+        profiles|check|info|doctor|deploy|export|history|rollback)
             (( $# == 0 )) || die "лишний параметр: $1"
             "cmd_$cmd" ;;
         help) usage ;;

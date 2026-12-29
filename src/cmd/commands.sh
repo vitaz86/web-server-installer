@@ -37,7 +37,10 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws server set [--web nginx|apache|caddy] [--db СПИСОК] [--php СПИСОК] [--node СПИСОК] [--email E]
                 [--backup ЧИСЛО|none]   ночные копии всех сайтов, сколько хранить
                 [--firewall ufw|none]   файрвол: открыты только SSH, 80 и 443
+                [--fail2ban ssh|all|none]   блокировать подбор паролей: SSH или ещё и вход на сайты
+                [--swap auto|2G|none]   файл подкачки
   ws profiles                 типы сайтов и требования
+  ws info                     сведения о сервере: ОС, процессор, память, диски, сеть, программы
   ws check                    проверка системы, ничего не меняет
   ws export                   все настройки одним файлом
   ws apply ФАЙЛ               применить настройки из файла
@@ -290,7 +293,7 @@ cmd_server() {
             (( $# )) || die "укажите, что изменить"
             while (( $# )); do
                 case $1 in
-                    --web|--db|--php|--node|--email|--backup|--firewall) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
+                    --web|--db|--php|--node|--email|--backup|--firewall|--fail2ban|--swap) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
                     *) die "неизвестный параметр: $1" ;;
                 esac
             done

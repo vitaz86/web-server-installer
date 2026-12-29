@@ -189,6 +189,18 @@ doc_firewall() {
     else doc_warn "файрвол на сервере не включён" "ws server set --firewall ufw, если порты не закрыты у хостера"; fi
 }
 
+doc_guard() { # подкачка и защита от подбора паролей
+    local total
+    if [[ ${SRV[fail2ban]} != none ]]; then doc_service fail2ban "fail2ban"
+    elif ! svc_active fail2ban; then doc_warn "подбор паролей SSH не блокируется" "ws server set --fail2ban ssh"; fi
+    swap_have
+    if (( REPLY > 0 )) && ! swap_on; then doc_bad "файл подкачки не включён" "ws deploy"; return 0; fi
+    swap_other
+    if (( REPLY > 0 )) || swap_on; then return 0; fi
+    total=$(awk '$1 == "MemTotal:" { print int($2 / 1024) }' "$SYSROOT/proc/meminfo" 2>/dev/null) || total=0
+    if (( ${total:-0} > 0 && total < 3900 )); then doc_warn "нет подкачки: при нехватке памяти ядро остановит базу или PHP" "ws server set --swap auto"; fi
+}
+
 cmd_doctor() {
     local d
     state_load
@@ -196,7 +208,7 @@ cmd_doctor() {
     on_server
     sorted_sites
     head_ "Настройки и службы"
-    doc_state; doc_services; doc_exposed; doc_firewall
+    doc_state; doc_services; doc_exposed; doc_firewall; doc_guard
     head_ "Сайты"
     (( ${#SITE_LIST[@]} )) || say "  сайтов нет"
     for d in "${SITE_LIST[@]}"; do

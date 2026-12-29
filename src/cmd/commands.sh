@@ -36,6 +36,7 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws server show              компоненты сервера
   ws server set [--web nginx|apache|caddy] [--db СПИСОК] [--php СПИСОК] [--node СПИСОК] [--email E]
                 [--backup ЧИСЛО|none]   ночные копии всех сайтов, сколько хранить
+                [--firewall ufw|none]   файрвол: открыты только SSH, 80 и 443
   ws profiles                 типы сайтов и требования
   ws check                    проверка системы, ничего не меняет
   ws export                   все настройки одним файлом
@@ -289,7 +290,7 @@ cmd_server() {
             (( $# )) || die "укажите, что изменить"
             while (( $# )); do
                 case $1 in
-                    --web|--db|--php|--node|--email|--backup) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
+                    --web|--db|--php|--node|--email|--backup|--firewall) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
                     *) die "неизвестный параметр: $1" ;;
                 esac
             done

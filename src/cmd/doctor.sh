@@ -181,6 +181,14 @@ doc_exposed() { # базы не должны быть видны из интер
     done
 }
 
+doc_firewall() {
+    if ufw_active; then doc_ok "файрвол ufw включён"; return 0; fi
+    if [[ ${SRV[firewall]} == ufw ]]; then doc_bad "файрвол ufw выключен" "ws deploy"; return 0; fi
+    fw_other
+    if [[ -n $REPLY ]]; then doc_ok "файрвол: $REPLY"
+    else doc_warn "файрвол на сервере не включён" "ws server set --firewall ufw, если порты не закрыты у хостера"; fi
+}
+
 cmd_doctor() {
     local d
     state_load
@@ -188,7 +196,7 @@ cmd_doctor() {
     on_server
     sorted_sites
     head_ "Настройки и службы"
-    doc_state; doc_services; doc_exposed
+    doc_state; doc_services; doc_exposed; doc_firewall
     head_ "Сайты"
     (( ${#SITE_LIST[@]} )) || say "  сайтов нет"
     for d in "${SITE_LIST[@]}"; do

@@ -41,6 +41,7 @@ packages_missing() { # -> MISSING
     ! any_site ssl yes || need+=(certbot bind9-dnsutils iproute2)
     ! any_site install_cms yes || need+=(unzip)
     [[ ${SRV[php]} == none && ${SRV[backup]} == none ]] || need+=(cron)
+    [[ ${SRV[firewall]} != ufw ]] || need+=(ufw)
     for v in ${SRV[php]//,/ }; do
         [[ $v != none ]] || continue
         need+=("php$v-fpm" "php$v-cli")

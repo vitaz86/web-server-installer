@@ -10,7 +10,7 @@ check_cms_user() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,19}$ ]] || { err "3-20 
 check_cms_email() { norm_email "$1" && [[ $REPLY != none ]] || { warn "нужен e-mail"; return 1; }; }
 
 wizard_server() {
-    local web=${SRV[web]} db pg
+    local web=${SRV[web]} db pg fw
     local -a items
     # Предлагаем только то, что эта версия умеет устанавливать
     if [[ $READY_WEB == *,* ]]; then
@@ -35,6 +35,8 @@ wizard_server() {
     if has_item "$READY_DB" postgresql; then ask_yesno pg "Нужен ещё и PostgreSQL?" "$pg"; fi
     SRV[web]=$web SRV[db]=$db
     if [[ $pg == yes ]]; then server_add_item db postgresql; fi
+    ask_yesno fw "Включить файрвол ufw? Снаружи останутся SSH, 80 и 443" "$([[ ${SRV[firewall]} == none ]] && state_exists && echo no || echo yes)"
+    if [[ $fw == yes ]]; then SRV[firewall]=ufw; else SRV[firewall]=none; fi
 }
 
 wizard_php() { # wizard_php ПРОФИЛЬ ТЕКУЩАЯ -> CHOICE

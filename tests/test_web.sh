@@ -94,3 +94,24 @@ t_w_firewall() { # длинный список правил не должен о
     server; sadd a.ru static; ! grep -q 'ufw allow' "$CALLS" || fail "файрвол выключен, а правила добавлены"
     UFW=1 sok --yes deploy; grep -q 'ufw allow 80/tcp' "$CALLS" && grep -q 'ufw allow 443/tcp' "$CALLS" || fail "порты не открыты"
 }
+t_w_fw_enable() { # порт SSH открывается раньше, чем включается файрвол
+    server; export SSH_PORT="2222 2200" SS_T='LISTEN 0 128 0.0.0.0:2022 0.0.0.0:* users:(("sshd",pid=1,fd=3))\nLISTEN 0 128 127.0.0.1:6010 0.0.0.0:* users:(("sshd",pid=2,fd=3))\nLISTEN 0 128 *:25 *:* users:(("master",pid=3,fd=3))\nLISTEN 0 128 [::1]:631 [::]:* users:(("cupsd",pid=4,fd=3))' SS_U='UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*\nUNCONN 0 0 10.0.0.2%eth0:68 0.0.0.0:* users:(("systemd-network",pid=5,fd=3))'
+    sok --yes --dry-run server set --firewall ufw; [[ ! -e $F/ufw.rules && ! -e $F/ufw.on ]] || fail "пробный запуск изменил файрвол"
+    sok --yes server set --firewall ufw; has "SSH 2022, 2200, 2222, 80, 443"; has "закроются: 25/tcp (master), 51820/udp."; has "Файрвол включён"
+    grep -qx ufw "$F/pkgs" || fail "пакет ufw"; [[ -e $F/ufw.on ]] || fail "не включён"
+    local p on; on=$(grep -n 'ufw --force enable' "$CALLS" | cut -d: -f1)
+    for p in 2222 2200 2022 80 443; do (( $(grep -n "ufw allow $p/tcp" "$CALLS" | head -1 | cut -d: -f1) < on )) || fail "порт $p открыт после включения"; done
+    ! grep -q '6010\|631\|ufw allow 25' "$F/ufw.rules" || fail "лишний порт: $(cat "$F/ufw.rules")"
+    # Повтор не открывает SSH заново: владелец мог ограничить его своим адресом
+    : > "$CALLS"; sok --yes deploy; ! grep -q 'ufw allow 2\|ufw --force' "$CALLS" || fail "$(cat "$CALLS")"
+    sok --yes server set --firewall none; has "останется включённым"; [[ -e $F/ufw.on ]] || fail "выключен без спроса"
+}
+t_w_fw_refuse() { # всё, что может закрыть доступ, оставляет файрвол выключенным
+    server; export SSH_NONE=1; sok --yes server set --firewall ufw; has "порт SSH определить не удалось"; [[ ! -e $F/ufw.on ]] || fail "включён без порта SSH"
+    SSH_CONNECTION="1.1.1.1 5 2.2.2.2 2345" UFW_LOSE=1 sok --yes deploy; has "не сохранилось"; [[ ! -e $F/ufw.on ]] || fail "включён без правила"
+    unset SSH_NONE; echo "ufw deny from any to any port 22" > "$F/ufw.rules"; sok --yes deploy; has "запрещающие правила"; [[ ! -e $F/ufw.on ]] || fail "включён с запретом"
+    rm "$F/ufw.rules"; UFW_FAIL=1 sok --yes deploy; has "ufw не включился"; has "Готово"
+    sok --yes deploy; [[ -e $F/ufw.on ]] || fail "не включён"; rm "$F/ufw.on"; sv doctor; has "файрвол ufw выключен"
+    sno --yes server set --firewall iptables; has "ufw или none"
+}
+t_w_fw_other() { server; echo netfilter-persistent > "$F/pkgs"; sno --yes server set --firewall ufw; has "другой файрвол: iptables"; ! grep -q 'apt-get.* install' "$CALLS" || fail "начал установку"; }

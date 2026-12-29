@@ -4,7 +4,7 @@
 # Все команды работают одинаково: загрузить -> изменить в памяти -> проверить целиком ->
 # показать разницу -> сохранить одной транзакцией. Файлы читаются как данные, не через source.
 
-SRV_KEYS="web db php node email backup"
+SRV_KEYS="web db php node email backup firewall"
 SITE_KEYS="profile user php node port start db db_name www ssl sftp locked install_cms cms_title cms_user cms_email cms_lang enabled"
 
 declare -A SRV=() SITE=() SITES=()
@@ -122,7 +122,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
 server_defaults() {
     SRV[web]=${SRV[web]:-nginx}
     local k
-    for k in db php node email backup; do SRV[$k]=${SRV[$k]:-none}; done
+    for k in db php node email backup firewall; do SRV[$k]=${SRV[$k]:-none}; done
 }
 
 sorted_sites() { # -> SITE_LIST
@@ -135,7 +135,7 @@ sorted_sites() { # -> SITE_LIST
 server_normalize() {
     local k
     server_defaults
-    SRV[web]=${SRV[web],,}
+    SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,}
     for k in db php node; do norm_list "${SRV[$k],,}"; SRV[$k]=$REPLY; done
     norm_email "${SRV[email]}" || die "исправьте e-mail"
     SRV[email]=$REPLY
@@ -265,6 +265,7 @@ validate_all() {
     if has_item "${SRV[db]}" mariadb && has_item "${SRV[db]}" mysql; then
         bad "MariaDB и MySQL нельзя поставить вместе: у них общие каталоги и порт"
     fi
+    [[ ${SRV[firewall]} == none || ${SRV[firewall]} == ufw ]] || bad "файрвол (firewall): ufw или none"
     [[ ${SRV[backup]} == none || ( ${SRV[backup]} =~ ^[1-9][0-9]{0,2}$ && ${SRV[backup]} -le 365 ) ]] || bad "ночные копии (backup): сколько хранить, от 1 до 365, или none"
     for v in ${SRV[php]//,/ }; do check_version PHP "$v" "${ORIG_SRV[php]:-none}"; done
     for v in ${SRV[node]//,/ }; do check_version Node.js "$v" "${ORIG_SRV[node]:-none}"; done

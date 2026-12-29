@@ -20,6 +20,7 @@ deploy_check() { # до вопроса «Продолжить?»: всё, что
     web_check
     db_check
     node_check
+    fw_check
     (( ${#ERRORS[@]} == 0 )) && return 0
     for v in "${ERRORS[@]}"; do err "$v"; done
     die "применить эти настройки нельзя"
@@ -39,6 +40,7 @@ deploy_plan() { # что произойдёт на сервере
     web_managed
     if [[ -n $REPLY && $REPLY != "${SRV[web]}" ]]; then warn "${LABEL[$REPLY]} будет остановлен, сайты прервутся на несколько секунд"; fi
     web_notes
+    fw_plan
     for d in "${SITE_LIST[@]}"; do
         [[ ${SITE[$d/install_cms]} == yes && ${SITE[$d/enabled]} == yes ]] || continue
         [[ -z $FILL || $d != "$DOMAIN" ]] || continue   # CMS придёт вместе с данными
@@ -140,16 +142,6 @@ self_install() { # чтобы дальше работала просто ком�
     note "Команда ws установлена в /usr/local/sbin/ws"
 }
 
-firewall_open() { # только если файрвол уже включён; сам ws его не включает
-    [[ ${SRV[web]} != none ]] && command -v ufw >/dev/null || return 0
-    local status
-    status=$(ufw status 2>/dev/null) || return 0
-    if [[ $status == *"Status: active"* ]]; then
-        run_cmd "порт 80 в файрволе" ufw allow 80/tcp
-        run_cmd "порт 443 в файрволе" ufw allow 443/tcp
-    fi
-}
-
 deploy() {
     local d
     take_lock
@@ -171,7 +163,7 @@ deploy() {
     [[ -z $FILL ]] || fill_site "$DOMAIN"
     configs_deploy
     sftp_users
-    firewall_open
+    fw_deploy
     ssl_deploy
     [[ $SSL_CHANGED == no ]] || configs_deploy
     cms_deploy

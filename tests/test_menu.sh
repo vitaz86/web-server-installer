@@ -1,10 +1,10 @@
 # shellcheck shell=bash
 menu() { OUT=$(printf '%s\n' "$@" | WS_INTERACTIVE=1 bash "$WS" --root "$T/root" 2>&1); RC=$?; [[ $OUT != *непредвиденный* ]] || fail "$OUT"; }
 t_wizard_two_sites() {
-    # Nginx, MariaDB, без PostgreSQL; у каждого сайта: PHP по умолчанию, без установки CMS, база, www, SSL, SFTP
-    menu "" "" "" да  site1.ru 1 "" "" "" "" "" ""  да  site2.ru 4 "" "" "" "" "" ""  нет  ""  ""  14
+    # Nginx, MariaDB, без PostgreSQL, файрвол; у каждого сайта: PHP по умолчанию, без установки CMS, база, www, SSL, SFTP
+    menu "" "" "" "" да  site1.ru 1 "" "" "" "" "" ""  да  site2.ru 4 "" "" "" "" "" ""  нет  ""  ""  14
     (( RC == 0 )) || fail "$OUT"
-    ok export; has "[site site1.ru]"; has "profile = modx"; has "db_name = ws_site2_ru"; hasnt "install_cms = yes"
+    ok export; has "[site site1.ru]"; has "profile = modx"; has "db_name = ws_site2_ru"; has "firewall = ufw"; hasnt "install_cms = yes"
 }
 t_menu_survives_error() {
     add a.ru php
@@ -25,7 +25,7 @@ def until(text):
         if time.time() > end or not select.select([fd], [], [], 15)[0]: sys.exit("нет: " + text + "\n" + (out + seen).decode(errors="replace"))
         seen += os.read(fd, 4096)
     out += seen
-for q, a in [("Номер [1]", ""), ("Номер [1]", ""), ("PostgreSQL?", ""), ("Добавить сайт?", "нет"), ("Сохранить?", "нет"), ("Выход", "14")]:
+for q, a in [("Номер [1]", ""), ("Номер [1]", ""), ("PostgreSQL?", ""), ("файрвол ufw?", ""), ("Добавить сайт?", "нет"), ("Сохранить?", "нет"), ("Выход", "14")]:
     until(q); os.write(fd, (a + "\n").encode())
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 P

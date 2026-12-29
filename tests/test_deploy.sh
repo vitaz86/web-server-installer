@@ -6,8 +6,15 @@ make_stubs() { # один раз на прогон; своё состояние 
     local c
     stub() { printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n%s\n' "$1" "$2" > "$STUBS/$1"; }
     for c in dpkg gpasswd chown chgrp logrotate; do stub $c 'exit 0'; done
-    stub ufw '[[ $1 != status || -z ${UFW:-} ]] || { echo "Status: active"; seq 1 20000; }'
-    stub ss '[[ -z ${BUSY:-} ]] || echo "LISTEN 0 1 *:80 *:* users:((\"$BUSY\",pid=1,fd=1))"'
+    stub ufw '[[ $1 != --force ]] || shift
+        case $1 in
+            status) if [[ -n ${UFW:-} || -e $F/ufw.on ]]; then echo "Status: active"; seq 1 20000; else echo "Status: inactive"; fi ;;
+            allow) [[ -n ${UFW_LOSE:-} ]] || echo "ufw allow $2" >> "$F/ufw.rules" ;;
+            show) cat "$F/ufw.rules" 2>/dev/null ;;
+            enable) [[ -z ${UFW_FAIL:-} ]] || { echo "ERROR: problem running"; exit 1; }; : > "$F/ufw.on" ;;
+            disable) rm -f "$F/ufw.on" ;;
+        esac'
+    stub ss '[[ "$*" != *-ltnp || -z ${SS_T:-} ]] || echo -e "$SS_T"; [[ "$*" != *-lunp || -z ${SS_U:-} ]] || echo -e "$SS_U"; [[ -z ${BUSY:-} ]] || echo "LISTEN 0 1 *:80 *:* users:((\"$BUSY\",pid=1,fd=1))"'
     stub ip 'echo "2: eth0 inet 203.0.113.5/24 scope global eth0"'
     stub dig '[[ $* != *" A" || " ${DNS:-} " != *" $4 "* ]] || echo "${DNS_IP:-203.0.113.5}"'
     stub install 'a=(); while (($#)); do case $1 in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done; exec /usr/bin/install "${a[@]}"'
@@ -19,7 +26,7 @@ make_stubs() { # один раз на прогон; своё состояние 
     stub getent 'case $1 in passwd) [[ -f $F/users/$2 ]] || exit 2; echo "$2:x:1:1::$(cat "$F/users/$2"):/x";; group) [[ -f $F/grp ]] || exit 2; echo "$2:x:1:$(paste -sd, "$F/grp")";; esac'
     stub chpasswd 'cat >> "$F/chpasswd"'
     stub runuser 'shift 3; exec "$@"'
-    stub sshd '[[ $1 != -T ]] || { [[ -n ${SSH_NOINC:-} ]] || echo "forcecommand internal-sftp -u 0027 -d /public"; }'
+    stub sshd '[[ $1 != -T || $# != 1 || -n ${SSH_NONE:-} ]] || printf "port %s\n" ${SSH_PORT:-22}; [[ $1 != -T ]] || { [[ -n ${SSH_NOINC:-} ]] || echo "forcecommand internal-sftp -u 0027 -d /public"; }'
     stub dpkg-query 'case $* in *Conffiles*) echo " /etc/nginx/sites-available/default $(md5sum < "$F/stock" | cut -d" " -f1)"
           for x in /etc/apache2/sites-available/000-default.conf /etc/caddy/Caddyfile; do echo " $x $(echo stock | md5sum | cut -d" " -f1)"; done;;
         *) shift 3; printf "%s\n" "$@" | grep -Fxf "$F/pkgs" | sed "s/$/ installed/"; exit 1;; esac'

@@ -8,7 +8,7 @@ umask 027
 export LC_ALL=C.UTF-8
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin   # после su в Debian их может не быть
 
-WS_VERSION="0.6.0"
+WS_VERSION="0.7.0"
 PREFIX=${WS_FSROOT:-}   # корень файловой системы: --root DIR (песочница) или WS_FSROOT (тесты)
 SANDBOX=no           # --root: только хранить настройки, сервер не трогать
 DRY_RUN=no
@@ -563,7 +563,7 @@ gen_end() {
 # Все команды работают одинаково: загрузить -> изменить в памяти -> проверить целиком ->
 # показать разницу -> сохранить одной транзакцией. Файлы читаются как данные, не через source.
 
-SRV_KEYS="web db php node email backup"
+SRV_KEYS="web db php node email backup firewall"
 SITE_KEYS="profile user php node port start db db_name www ssl sftp locked install_cms cms_title cms_user cms_email cms_lang enabled"
 
 declare -A SRV=() SITE=() SITES=()
@@ -681,7 +681,7 @@ config_parse() { # config_parse ФАЙЛ server|site|any
 server_defaults() {
     SRV[web]=${SRV[web]:-nginx}
     local k
-    for k in db php node email backup; do SRV[$k]=${SRV[$k]:-none}; done
+    for k in db php node email backup firewall; do SRV[$k]=${SRV[$k]:-none}; done
 }
 
 sorted_sites() { # -> SITE_LIST
@@ -694,7 +694,7 @@ sorted_sites() { # -> SITE_LIST
 server_normalize() {
     local k
     server_defaults
-    SRV[web]=${SRV[web],,}
+    SRV[web]=${SRV[web],,} SRV[firewall]=${SRV[firewall],,}
     for k in db php node; do norm_list "${SRV[$k],,}"; SRV[$k]=$REPLY; done
     norm_email "${SRV[email]}" || die "исправьте e-mail"
     SRV[email]=$REPLY
@@ -824,6 +824,7 @@ validate_all() {
     if has_item "${SRV[db]}" mariadb && has_item "${SRV[db]}" mysql; then
         bad "MariaDB и MySQL нельзя поставить вместе: у них общие каталоги и порт"
     fi
+    [[ ${SRV[firewall]} == none || ${SRV[firewall]} == ufw ]] || bad "файрвол (firewall): ufw или none"
     [[ ${SRV[backup]} == none || ( ${SRV[backup]} =~ ^[1-9][0-9]{0,2}$ && ${SRV[backup]} -le 365 ) ]] || bad "ночные копии (backup): сколько хранить, от 1 до 365, или none"
     for v in ${SRV[php]//,/ }; do check_version PHP "$v" "${ORIG_SRV[php]:-none}"; done
     for v in ${SRV[node]//,/ }; do check_version Node.js "$v" "${ORIG_SRV[node]:-none}"; done
@@ -3119,6 +3120,7 @@ deploy_check() { # до вопроса «Продолжить?»: всё, что
     web_check
     db_check
     node_check
+    fw_check
     (( ${#ERRORS[@]} == 0 )) && return 0
     for v in "${ERRORS[@]}"; do err "$v"; done
     die "применить эти настройки нельзя"
@@ -3138,6 +3140,7 @@ deploy_plan() { # что произойдёт на сервере
     web_managed
     if [[ -n $REPLY && $REPLY != "${SRV[web]}" ]]; then warn "${LABEL[$REPLY]} будет остановлен, сайты прервутся на несколько секунд"; fi
     web_notes
+    fw_plan
     for d in "${SITE_LIST[@]}"; do
         [[ ${SITE[$d/install_cms]} == yes && ${SITE[$d/enabled]} == yes ]] || continue
         [[ -z $FILL || $d != "$DOMAIN" ]] || continue   # CMS придёт вместе с данными
@@ -3239,16 +3242,6 @@ self_install() { # чтобы дальше работала просто ком�
     note "Команда ws установлена в /usr/local/sbin/ws"
 }
 
-firewall_open() { # только если файрвол уже включён; сам ws его не включает
-    [[ ${SRV[web]} != none ]] && command -v ufw >/dev/null || return 0
-    local status
-    status=$(ufw status 2>/dev/null) || return 0
-    if [[ $status == *"Status: active"* ]]; then
-        run_cmd "порт 80 в файрволе" ufw allow 80/tcp
-        run_cmd "порт 443 в файрволе" ufw allow 443/tcp
-    fi
-}
-
 deploy() {
     local d
     take_lock
@@ -3270,7 +3263,7 @@ deploy() {
     [[ -z $FILL ]] || fill_site "$DOMAIN"
     configs_deploy
     sftp_users
-    firewall_open
+    fw_deploy
     ssl_deploy
     [[ $SSL_CHANGED == no ]] || configs_deploy
     cms_deploy
@@ -3290,6 +3283,124 @@ deploy() {
         [[ ${SITE[$d/locked]} == no ]] || note "сайт закрыт паролем до команды: ws site open $d"
         note "пароли: ws site access $d"
     done
+}
+
+# ===== src/deploy/firewall.sh =====
+# Файрвол ufw. Включается только по настройке firewall = ufw, порт SSH открывается до включения.
+
+ufw_active() { # без LC_ALL ufw отвечает на языке системы
+    local s
+    command -v ufw >/dev/null || return 1
+    s=$(LC_ALL=C ufw status 2>/dev/null) || return 1
+    [[ $s == *"Status: active"* ]]
+}
+
+fw_other() { # другой работающий файрвол -> REPLY (пусто - нет)
+    REPLY=""
+    # Пакет ufw вытесняет netfilter-persistent вместе с его правилами
+    pkgs_installed iptables-persistent netfilter-persistent
+    if [[ $REPLY == *persistent* ]]; then REPLY="iptables (netfilter-persistent)"; return 0; fi
+    REPLY=""
+    if svc_active firewalld; then REPLY=firewalld; elif svc_active nftables; then REPLY=nftables; fi
+}
+
+fw_check() {
+    [[ ${SRV[firewall]} == ufw ]] && ! ufw_active || return 0
+    fw_other
+    [[ -z $REPLY ]] || ERRORS+=("уже работает другой файрвол: $REPLY. Настройте порты в нём и оставьте firewall = none")
+}
+
+listen_ports() { # listen_ports t|u: внешние порты, строки «порт процесс»
+    command -v ss >/dev/null || return 0
+    ss -H "-l${1}np" 2>/dev/null | awk '{
+        a = $4; p = a; sub(/.*:/, "", p); sub(/:[^:]*$/, "", a); sub(/%.*/, "", a)
+        if (a ~ /^127\./ || a == "[::1]" || a ~ /^\[::ffff:127\./ || p !~ /^[0-9]+$/) next
+        n = $0; if (n ~ /\(\("/) { sub(/.*\(\("/, "", n); sub(/".*/, "", n) } else n = "?"
+        print p, n }' | sort -un || true
+}
+
+ssh_ports() { # все порты, по которым сейчас или после перезапуска доступен SSH -> SSH_PORTS
+    local p list
+    SSH_PORTS=()
+    install -d -m 755 "$PREFIX/run/sshd" 2>/dev/null || true   # без него sshd -T не работает
+    list=$({
+        sshd -T 2>/dev/null | awk '$1 == "port" { print $2 }'
+        listen_ports t | awk '$2 == "sshd" || $2 == "dropbear" { print $1 }'
+        # В Ubuntu порт может держать systemd, а не sshd
+        if svc_active ssh.socket; then systemctl show -p Listen ssh.socket | grep -oE '[0-9]+ \(Stream\)' | cut -d' ' -f1; fi
+        # Порт этого подключения; sudo эту переменную обычно убирает
+        awk '{ print $4 }' <<<"${SSH_CONNECTION:-}"
+    } || true)
+    for p in $(sort -un <<<"$list"); do
+        if [[ $p =~ ^[0-9]{1,5}$ ]] && (( p > 0 && p < 65536 )); then SSH_PORTS+=("$p"); fi
+    done
+}
+
+fw_plan() { # что изменится, до подтверждения
+    local proto p name extra="" web=""
+    if [[ ${SRV[firewall]} == none ]]; then
+        if [[ ${ORIG_SRV[firewall]:-none} == ufw ]] && ufw_active; then note "Файрвол ufw останется включённым. Выключить: ufw disable"; fi
+        return 0
+    fi
+    ! ufw_active || return 0
+    ssh_ports
+    (( ${#SSH_PORTS[@]} )) || { warn "порт SSH определить не удалось, поэтому файрвол не будет включён"; return 0; }
+    [[ ${SRV[web]} == none ]] || web=", 80, 443"
+    p="${SSH_PORTS[*]}"
+    head_ "Файрвол"
+    say "  будет включён ufw, снаружи останутся порты: SSH ${p// /, }$web"
+    for proto in t u; do
+        while read -r p name; do
+            [[ -n $p ]] || continue
+            if [[ $proto == t ]]; then
+                [[ " ${SSH_PORTS[*]} " != *" $p "* ]] || continue
+                [[ ${SRV[web]} == none || ( $p != 80 && $p != 443 ) ]] || continue
+            else [[ $p != 68 && $p != 546 ]] || continue; fi   # DHCP ufw пропускает сам
+            extra+="${extra:+, }$p/${proto}"; extra=${extra/%\/t//tcp}; extra=${extra/%\/u//udp}
+            [[ $name == "?" ]] || extra+=" ($name)"
+        done < <(listen_ports "$proto")
+    done
+    [[ -z $extra ]] || warn "сейчас слушают и снаружи закроются: $extra. Нужный порт откройте заранее: ufw allow ПОРТ"
+}
+
+fw_deploy() {
+    local p added
+    command -v ufw >/dev/null || return 0
+    if ufw_active; then fw_web_ports; return 0; fi
+    [[ ${SRV[firewall]} == ufw ]] || return 0
+    head_ "Файрвол"
+    ssh_ports
+    if (( ${#SSH_PORTS[@]} == 0 )); then
+        warn "порт SSH определить не удалось, файрвол не включён, чтобы не закрыть доступ. Включите сами: ufw allow ПОРТ/tcp, затем ufw enable"
+        return 0
+    fi
+    # Запрет, записанный раньше, сработает прежде нашего разрешения
+    added=$(LC_ALL=C ufw show added 2>/dev/null) || added=""
+    if grep -Eq '^ufw (route )?(insert [0-9]+ )?(deny|reject)' <<<"$added"; then
+        warn "в ufw уже есть запрещающие правила, файрвол не включён, чтобы не закрыть доступ по SSH. Проверьте их: ufw show added, затем ufw enable"
+        return 0
+    fi
+    for p in "${SSH_PORTS[@]}"; do run_cmd "порт SSH $p в файрволе" ufw allow "$p/tcp"; done
+    fw_web_ports
+    added=$(LC_ALL=C ufw show added 2>/dev/null) || added=""
+    for p in "${SSH_PORTS[@]}"; do
+        grep -Eq "^ufw allow $p/tcp( |\$)" <<<"$added" || { warn "правило для порта SSH $p не сохранилось, файрвол не включён"; return 0; }
+    done
+    # В некоторых контейнерах ufw не работает: сайты из-за этого останавливать не нужно
+    if ( umask 022; ufw --force enable ) >>"$LOG_DIR/deploy.log" 2>&1 </dev/null && ufw_active; then
+        p="${SSH_PORTS[*]}"
+        say "Файрвол включён, SSH открыт на порту ${p// /, }"
+        note "Не закрывая это подключение, проверьте вход по SSH в новом окне. Если не получается: ufw disable"
+    else
+        ufw --force disable >>"$LOG_DIR/deploy.log" 2>&1 </dev/null || true
+        warn "ufw не включился, сервер работает без файрвола. Подробности: $LOG_DIR/deploy.log"
+    fi
+}
+
+fw_web_ports() {
+    [[ ${SRV[web]} != none ]] || return 0
+    run_cmd "порт 80 в файрволе" ufw allow 80/tcp
+    run_cmd "порт 443 в файрволе" ufw allow 443/tcp
 }
 
 # ===== src/deploy/nginx.sh =====
@@ -3796,6 +3907,7 @@ packages_missing() { # -> MISSING
     ! any_site ssl yes || need+=(certbot bind9-dnsutils iproute2)
     ! any_site install_cms yes || need+=(unzip)
     [[ ${SRV[php]} == none && ${SRV[backup]} == none ]] || need+=(cron)
+    [[ ${SRV[firewall]} != ufw ]] || need+=(ufw)
     for v in ${SRV[php]//,/ }; do
         [[ $v != none ]] || continue
         need+=("php$v-fpm" "php$v-cli")
@@ -4438,6 +4550,7 @@ ws $WS_VERSION - настройка веб-сервера без панели у
   ws server show              компоненты сервера
   ws server set [--web nginx|apache|caddy] [--db СПИСОК] [--php СПИСОК] [--node СПИСОК] [--email E]
                 [--backup ЧИСЛО|none]   ночные копии всех сайтов, сколько хранить
+                [--firewall ufw|none]   файрвол: открыты только SSH, 80 и 443
   ws profiles                 типы сайтов и требования
   ws check                    проверка системы, ничего не меняет
   ws export                   все настройки одним файлом
@@ -4691,7 +4804,7 @@ cmd_server() {
             (( $# )) || die "укажите, что изменить"
             while (( $# )); do
                 case $1 in
-                    --web|--db|--php|--node|--email|--backup) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
+                    --web|--db|--php|--node|--email|--backup|--firewall) need_arg "$@"; key=${1#--}; SRV[$key]=$2; shift 2 ;;
                     *) die "неизвестный параметр: $1" ;;
                 esac
             done
@@ -4964,6 +5077,14 @@ doc_exposed() { # базы не должны быть видны из интер
     done
 }
 
+doc_firewall() {
+    if ufw_active; then doc_ok "файрвол ufw включён"; return 0; fi
+    if [[ ${SRV[firewall]} == ufw ]]; then doc_bad "файрвол ufw выключен" "ws deploy"; return 0; fi
+    fw_other
+    if [[ -n $REPLY ]]; then doc_ok "файрвол: $REPLY"
+    else doc_warn "файрвол на сервере не включён" "ws server set --firewall ufw, если порты не закрыты у хостера"; fi
+}
+
 cmd_doctor() {
     local d
     state_load
@@ -4971,7 +5092,7 @@ cmd_doctor() {
     on_server
     sorted_sites
     head_ "Настройки и службы"
-    doc_state; doc_services; doc_exposed
+    doc_state; doc_services; doc_exposed; doc_firewall
     head_ "Сайты"
     (( ${#SITE_LIST[@]} )) || say "  сайтов нет"
     for d in "${SITE_LIST[@]}"; do
@@ -4998,7 +5119,7 @@ check_cms_user() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{2,19}$ ]] || { err "3-20 
 check_cms_email() { norm_email "$1" && [[ $REPLY != none ]] || { warn "нужен e-mail"; return 1; }; }
 
 wizard_server() {
-    local web=${SRV[web]} db pg
+    local web=${SRV[web]} db pg fw
     local -a items
     # Предлагаем только то, что эта версия умеет устанавливать
     if [[ $READY_WEB == *,* ]]; then
@@ -5023,6 +5144,8 @@ wizard_server() {
     if has_item "$READY_DB" postgresql; then ask_yesno pg "Нужен ещё и PostgreSQL?" "$pg"; fi
     SRV[web]=$web SRV[db]=$db
     if [[ $pg == yes ]]; then server_add_item db postgresql; fi
+    ask_yesno fw "Включить файрвол ufw? Снаружи останутся SSH, 80 и 443" "$([[ ${SRV[firewall]} == none ]] && state_exists && echo no || echo yes)"
+    if [[ $fw == yes ]]; then SRV[firewall]=ufw; else SRV[firewall]=none; fi
 }
 
 wizard_php() { # wizard_php ПРОФИЛЬ ТЕКУЩАЯ -> CHOICE

@@ -20,6 +20,8 @@ take_lock() {
     txn_recover
 }
 
+lock_busy() { [[ -r $LOCK_FILE ]] && ! ( flock -n 9 ) 9<"$LOCK_FILE"; } # другая копия ws работает прямо сейчас
+
 txn_recover() { # вызывать только под блокировкой
     [[ -d $TXN_DIR ]] || return 0
     warn "прошлый запуск был прерван, возвращаю файлы в исходное состояние"

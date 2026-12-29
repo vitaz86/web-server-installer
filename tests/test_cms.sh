@@ -66,7 +66,7 @@ t_c_validation() {
     menu 2 b.ru 1 "" да "Моё кафе" "" мусор me@b.ru "" "" нет "" 15; ok site show b.ru; has "cms_title = Моё кафе"; has "cms_email = me@b.ru"; has "install_cms = yes"
 }
 t_c_drupal() {
-    cms drupal; no_leaks; has "Drupal 12.0.1"; has "a.ru/user/login"; hasnt "user/login/"; log '"site_name":"Кафе \"У О'"'"'Нила\" & <Ко>"'; log '"langcode":"ru"'; log 'Drupal\\mysql\\Driver\\Database\\mysql'
+    cms drupal; [[ -s $F/var/www/a.ru/private/drupal/app/vendor/autoload.php && ! -e $P/vendor && ! -e $P/web ]] || fail "раскладка"; no_leaks; has "Drupal 12.0.1"; has "a.ru/user/login"; hasnt "user/login/"; log '"site_name":"Кафе \"У О'"'"'Нила\" & <Ко>"'; log '"langcode":"ru"'; log 'Drupal\\mysql\\Driver\\Database\\mysql'
     local s=$P/sites/default/settings.php; grep -Fq "['^(www\\.)?a\\.ru\$']" "$s" || fail "$(cat "$s")"; [[ $(stat -c %a "$s") == 440 && $(stat -c %a "$P/sites/default") == 550 && -d $F/var/www/a.ru/private/drupal/config ]] || fail "права"
     sok --yes site fix a.ru; [[ $(stat -c %a "$s") == 440 ]] || fail "права после fix"; chmod -R u+w "$P"; sok --yes site reset a.ru; clean; [[ ! -e $F/var/www/a.ru/private/drupal ]] || fail "остатки"
 }
@@ -79,4 +79,8 @@ t_c_opencart3() {
     local p; cms opencart3; no_leaks; has "OpenCart 3.0.5.1"; log "opencart3 "; DNS="a.ru www.a.ru" sok --yes site set a.ru --ssl
     [[ $(grep -c "'https://a.ru/" "$P/config.php") == 2 && $(grep -c "'https://a.ru/" "$P/admin/config.php") == 3 && -d $F/var/www/a.ru/private/storage/logs && ! -e $P/install ]] || fail "$(cat "$P/admin/config.php")"
 }
-t_c_ocstore() { cms ocstore; has "ocStore 3.0.4.1"; no_leaks; want 403 a.ru /system/x; }
+t_c_one_fails() { # сбой одной CMS не мешает другой
+    server; FIX_FAIL=1 sno --yes site add a.ru --profile joomla --db mariadb --install-cms; has "CMS не установлена: a.ru"; clean
+    sadd b.ru static; [[ $(secret a.ru cms_state) == "done" ]] || fail "повтор"
+}
+t_c_ocstore() { cms ocstore; grep -q "SET value='0' WHERE \`key\`='config_currency_auto'" "$F/sql" || fail "курсы"; has "ocStore 3.0.4.1"; no_leaks; want 403 a.ru /system/x; }

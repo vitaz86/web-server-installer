@@ -8,7 +8,7 @@ umask 027
 export LC_ALL=C.UTF-8
 PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin   # после su в Debian их может не быть
 
-WS_VERSION="0.9.0"
+WS_VERSION="0.9.1"
 PREFIX=${WS_FSROOT:-}   # корень файловой системы: --root DIR (песочница) или WS_FSROOT (тесты)
 SANDBOX=no           # --root: только хранить настройки, сервер не трогать
 DRY_RUN=no
@@ -200,6 +200,8 @@ take_lock() {
     flock -w "${WS_LOCK_WAIT:-10}" "$LOCK_FD" || die "другая копия ws сейчас меняет настройки, повторите позже"
     txn_recover
 }
+
+lock_busy() { [[ -r $LOCK_FILE ]] && ! ( flock -n 9 ) 9<"$LOCK_FILE"; } # другая копия ws работает прямо сейчас
 
 txn_recover() { # вызывать только под блокировкой
     [[ -d $TXN_DIR ]] || return 0
@@ -1415,7 +1417,12 @@ cms_setup_opencart3() {
     : | as_site tee "$PUB/config.php" "$PUB/admin/config.php" >/dev/null
     cms_setup_opencart
 }
-cms_setup_ocstore() { cms_setup_opencart3; }
+cms_setup_ocstore() {
+    cms_setup_opencart3
+    # Курсы загружаются при каждом входе в админку с сайта Нацбанка Украины. Если он отвечает не курсами, админка падает
+    sql <<<"UPDATE \`${SITE[$D/db_name]}\`.oc_setting SET value='0' WHERE \`key\`='config_currency_auto';"
+    note "$D: автообновление курсов валют выключено, включается в настройках магазина"
+}
 cms_setup_opencart() {
     local n db=${SITE[$D/db_name]}
     local -a lang=(--language en-gb)
@@ -1491,7 +1498,13 @@ cms_files_drupal() {
     read -r REL_VER REL_URL REL_SHA <<<"$best"
     [[ ${REL_SHA:-} =~ ^[0-9a-f]{32}$ && $REL_URL == https://ftp.drupal.org/files/projects/* ]] || die "не нашёл выпуск Drupal $major"
     fetch "$REL_URL" "$CMS_TMP/cms.zip" "$REL_SHA"
-    unpack "$CMS_TMP/cms.zip" core/includes/install.core.inc
+    unpack "$CMS_TMP/cms.zip" core/includes/install.core.inc "$ROOT/private/drupal/app"
+    if [[ -d $ROOT/private/drupal/app/vendor ]]; then
+        # С версии 12 библиотеки лежат рядом с корнем сайта, а не в нём, и ищут его в соседнем каталоге web
+        run_cmd "корень Drupal" as_site ln -sfn ../../../public "$ROOT/private/drupal/app/web"
+        run_cmd "библиотеки Drupal" as_site sed -i "s|__DIR__ *\\. *'/\\.\\./vendor/|dirname(__DIR__) . '/private/drupal/app/vendor/|" "$PUB/autoload.php" "$PUB/autoload_runtime.php"
+        grep -q "/private/drupal/app/vendor/" "$PUB/autoload.php" || die "$D: формат архива Drupal изменился, установка невозможна"
+    fi
     say "Drupal $REL_VER"
 }
 
@@ -2614,6 +2627,9 @@ site_adopt() { # ws site adopt ДОМЕН --profile ТИП --from КАТАЛОГ
         set_site "$d" db "$engine"
     elif [[ -n ${CONF_MAP[$rules]:-} ]]; then die "$d: в $FILL_FROM нет настроек ${PROFILE[${SITE[$d/profile]}/label]}. Проверьте --profile и --from"
     fi
+    if [[ $rules == drupal && ! -d $FILL_FROM/vendor && -d $FILL_FROM/../vendor ]]; then
+        die "$d: библиотеки Drupal лежат вне каталога сайта ($FILL_FROM/../vendor), такой сайт ws перенести не умеет"
+    fi
     # Готовый сайт не нужно закрывать паролем
     set_site "$d" locked no
 
@@ -2897,7 +2913,7 @@ cms_https() { # перевести на https; у родственных CMS ф�
 }
 
 # От имени пользователя сайта. Пароли передаются через окружение: в списке процессов их не видно
-as_site() { ( cd "$PUB" && HOME=$ROOT/tmp TMPDIR=$ROOT/tmp exec runuser -u "$U" -- "$@" ); }
+as_site() { ( cd "$PUB" && TMPDIR=$ROOT/tmp exec runuser -u "$U" -- env "HOME=$ROOT/tmp" "$@" ); } # HOME runuser подменяет сам
 site_php() { as_site "php$V" "$@"; }
 
 # php с параметрами из окружения: site_php_args СКРИПТ аргумент... ; @ИМЯ заменяется значением переменной
@@ -2974,7 +2990,8 @@ fetch() { # fetch АДРЕС ФАЙЛ [SHA256 или MD5: некоторые CMS
     chmod 644 "$2"
 }
 
-unpack() { # unpack АРХИВ ФАЙЛ-ПРИЗНАК: распаковать и перенести в public каталог, где лежит признак
+unpack() { # unpack АРХИВ ФАЙЛ-ПРИЗНАК [КАТАЛОГ]: распаковать и перенести в public каталог, где лежит признак;
+    # остальное содержимое архива - в КАТАЛОГ, если признак лежал в подкаталоге web
     local dir=$ROOT/tmp/ws-unpack src="" x
     rm -rf -- "$dir"
     run_cmd "распаковка" as_site unzip -q "$1" -d "$dir"
@@ -2984,6 +3001,10 @@ unpack() { # unpack АРХИВ ФАЙЛ-ПРИЗНАК: распаковать �
     [[ -n $src ]] || die "в архиве нет $2: формат изменился, установка невозможна"
     # Не cp каталог/. : он перенёс бы и права каталога, открыв public посреди установки
     run_cmd "перенос файлов" as_site find "$src" -mindepth 1 -maxdepth 1 -exec mv -t "$PUB" -- {} +
+    if [[ -n ${3:-} && ${src##*/} == web ]]; then
+        run_cmd "каталог программы" as_site mkdir -p "$3"
+        run_cmd "перенос файлов" as_site find "${src%/*}" -mindepth 1 -maxdepth 1 ! -name web -exec mv -t "$3" -- {} +
+    fi
     rm -rf -- "$dir"
 }
 
@@ -3040,7 +3061,6 @@ cms_install() {
     CMS_BUSY=""
     secret_set "$d" cms_state done cms_scheme "$SCHEME"
     rm -rf -- "$CMS_TMP"; CMS_TMP=""
-    CMS_CHANGED=yes
     say "${PROFILE[$P/label]} установлен. Вход: $SCHEME://$d/$(cms_admin "$d"; printf %s "$REPLY")"
     cms_probe "$d"
 }
@@ -3052,16 +3072,25 @@ cms_probe() { # отвечают ли главная и страница вхо�
     cms_admin "$d"
     for path in "" "$REPLY"; do
         code=$(curl -sk --noproxy '*' -m 60 -K - -o /dev/null -w '%{http_code}' --resolve "$d:$port:127.0.0.1" "$SCHEME://$d/$path" <<<"$auth") || code=000
+        if [[ $RULES == drupal && -z $path && $code == 403 ]]; then note "$d: главная закрыта для посетителей, пока вы не выберете её в админке Drupal"; continue; fi
         [[ $code =~ ^[23] ]] || warn "$d: страница /$path отвечает кодом $code. Журналы: /var/www/$d/logs, ${WEB_LOGS[${SRV[web]}]}"
     done
 }
 
 cms_deploy() {
     local d
-    CMS_CHANGED=no
+    CMS_CHANGED=no CMS_FAILED=""
     for d in "${SITE_LIST[@]}"; do
         [[ ${SITE[$d/enabled]} == yes ]] || continue
-        [[ ${SITE[$d/install_cms]} == no ]] || cms_install "$d"
+        if [[ ${SITE[$d/install_cms]} == yes ]]; then
+            secret_load "$d"
+            if [[ ${SECRET[cms_state]:-none} != "done" ]]; then
+                # Отдельно: сбой одного сайта не должен мешать остальным
+                run_isolated cms_install "$d"
+                if (( LAST_RC )); then CMS_FAILED+=" $d"; continue; fi
+                CMS_CHANGED=yes
+            fi
+        fi
         cms_https_sync "$d"
     done
 }
@@ -3496,6 +3525,9 @@ deploy() {
     cms_deploy
     [[ $CMS_CHANGED == no ]] || configs_deploy   # задания планировщика
     f2b_deploy
+    if [[ -n $CMS_FAILED ]]; then
+        die "CMS не установлена:$CMS_FAILED. Остальное готово. Повторить: ws deploy. Отказаться от установки: ws site set ДОМЕН --no-install-cms"
+    fi
     rm -f -- "$LIB_DIR/pending"
     for d in "${SITE_LIST[@]}"; do
         secret_load "$d"
@@ -4641,11 +4673,15 @@ node_apply() { # после веб-сервера: старое приложен
         if gen_changed "$UNIT_DIR/$u"; then
             if [[ -n ${GEN_OLD[$UNIT_DIR/$u]:-} ]]; then NODE_RESTORE+=" $u"; else NODE_STARTED+=" $u"; fi
             run_cmd "автозапуск $d" systemctl enable "$u"
-            run_cmd "запуск $d" systemctl restart "$u"
+            app_start "$d" "$u"
         elif app_ready "$d" && ! svc_active "$u"; then
-            run_cmd "запуск $d" systemctl restart "$u"
+            app_start "$d" "$u"
         fi
     done
+}
+
+app_start() { # сломанное приложение - не повод отменять настройки всего сервера
+    try_cmd "запуск $1" systemctl restart "$2" || warn "$1: приложение не запустилось. Установить зависимости: ws app install $1, причина: ws app logs $1"
 }
 
 node_undo() { # из services_after_undo: файлы служб уже прежние
@@ -5182,7 +5218,7 @@ ssl_name_ready() { # ведёт ли имя на этот сервер; инач
     local n=$1 ip ips own file token got host rc=0
     REASON=""
     ips=$(dns_ips "$n")
-    [[ -n $ips ]] || { REASON="нет записи A или AAAA"; return 1; }
+    [[ -n $ips ]] || { REASON="нет записи A или AAAA (новая запись становится видна не сразу, иногда через несколько часов)"; return 1; }
     own=$(ip -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4}') || own=""
     file=$LIB_DIR/acme/.well-known/acme-challenge/ws-$(rand_hex 8) token=$(rand_hex 16)
     printf '%s\n' "$token" > "$file"; chmod 644 "$file"
@@ -5853,7 +5889,9 @@ cmd_ssl() {
             deploy_check
             deploy_plan
             confirm "Запросить сертификат для $DOMAIN?"
-            deploy ;;
+            deploy
+            ssl_select "$DOMAIN"
+            [[ $CERT_KIND == le ]] || die "$DOMAIN: сертификат не получен" ;;
         *) die "неизвестная команда: ws ssl $sub" ;;
     esac
 }
@@ -6066,7 +6104,8 @@ doc_site() {
     case $code in
         000) doc_bad "$d: сайт не отвечает" "ws deploy" ;;
         5*) doc_bad "$d: сайт отвечает ошибкой $code" "причина в /var/www/$d/logs и ${WEB_LOGS[${SRV[web]}]}" ;;
-        403|404) doc_warn "$d: главная страница отвечает кодом $code" "проверьте, загружены ли файлы в /var/www/$d/public" ;;
+        403) if [[ ${PROFILE[${SITE[$d/profile]}/rules]:-} != drupal ]]; then doc_warn "$d: главная страница отвечает кодом $code" "проверьте, загружены ли файлы в /var/www/$d/public"; fi ;;
+        404) doc_warn "$d: главная страница отвечает кодом $code" "проверьте, загружены ли файлы в /var/www/$d/public" ;;
     esac
     doc_cert "$d"
     if [[ ${SITE[$d/locked]} == no ]]; then
@@ -6080,7 +6119,8 @@ doc_site() {
     fi
     x=$(find "$dir" ! -user "$u" -print -quit 2>/dev/null) || x=""
     [[ -z $x ]] || doc_warn "$d: у части файлов чужой владелец (${x#"$PREFIX"})" "ws site fix $d"
-    x=$(find "$dir" ! -type l -perm -o+w -print -quit 2>/dev/null) || x=""
+    # files/php Drupal сам открывает на запись, посторонним его закрывают каталоги выше
+    x=$(find "$dir" -path '*/files/php' -prune -o ! -type l -perm -o+w -print -quit 2>/dev/null) || x=""
     [[ -z $x ]] || doc_warn "$d: файлы доступны на запись всем (${x#"$PREFIX"})" "ws site fix $d"
     if [[ ${SITE[$d/node]} != none ]]; then doc_app "$d"; fi
     (( bad != DOC_BAD + DOC_WARN )) || doc_ok "$d: отвечает, код $code"
@@ -7375,7 +7415,7 @@ main() {
         fi
     fi
 
-    if [[ $SANDBOX == no && -e $LIB_DIR/pending && ${1:-} != deploy ]]; then
+    if [[ $SANDBOX == no && -e $LIB_DIR/pending && ${1:-} != deploy ]] && ! lock_busy; then
         warn "прошлое применение настроек не завершилось. Повторить: ws deploy, отменить: ws rollback"
     fi
 

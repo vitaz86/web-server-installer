@@ -36,7 +36,7 @@ mapfile -t all < <(compgen -A function | grep -E "^t_(${1:-.*})")
 one() {
     local s=$SECONDS out rc=0
     out=$(timeout -k 2 "${WS_TEST_TIMEOUT:-240}" bash tests/run.sh --one "$1" 2>&1 </dev/null) || rc=$?
-    if (( rc == 0 )); then echo "ok   $1 ($((SECONDS - s)) с)"
+    if (( rc == 0 )); then : > "$WORK/good.$1"; echo "ok   $1 ($((SECONDS - s)) с)"
     else : > "$WORK/bad.$1"; echo "FAIL $1 (код $rc, $((SECONDS - s)) с)"$'\n'"$out"; fi
 }
 for t in "${all[@]}"; do
@@ -44,6 +44,8 @@ for t in "${all[@]}"; do
     while (( $(jobs -rp | wc -l) >= ${WS_TEST_JOBS:-$(nproc)} )); do wait -n; done
 done
 wait
-bad=$(find "$WORK" -name 'bad.*' | wc -l)
+# Оборванный тест не оставил отметки об успехе и тоже считается ошибкой
+for t in "${all[@]}"; do [[ -e $WORK/good.$t || -e $WORK/bad.$t ]] || { : > "$WORK/bad.$t"; echo "FAIL $t (оборван)"; }; done
+bad=$(find "$WORK" -maxdepth 1 -name 'bad.*' | wc -l)
 echo "Всего: ${#all[@]}, с ошибкой: $bad"
 (( bad == 0 && ${#all[@]} > 0 ))

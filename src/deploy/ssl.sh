@@ -37,7 +37,7 @@ ssl_name_ready() { # ведёт ли имя на этот сервер; инач
     local n=$1 ip ips own file token got host rc=0
     REASON=""
     ips=$(dns_ips "$n")
-    [[ -n $ips ]] || { REASON="нет записи A или AAAA"; return 1; }
+    [[ -n $ips ]] || { REASON="нет записи A или AAAA (новая запись становится видна не сразу, иногда через несколько часов)"; return 1; }
     own=$(ip -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4}') || own=""
     file=$LIB_DIR/acme/.well-known/acme-challenge/ws-$(rand_hex 8) token=$(rand_hex 16)
     printf '%s\n' "$token" > "$file"; chmod 644 "$file"

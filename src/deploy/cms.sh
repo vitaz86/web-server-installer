@@ -33,7 +33,7 @@ cms_https() { # перевести на https; у родственных CMS ф�
 }
 
 # От имени пользователя сайта. Пароли передаются через окружение: в списке процессов их не видно
-as_site() { ( cd "$PUB" && HOME=$ROOT/tmp TMPDIR=$ROOT/tmp exec runuser -u "$U" -- "$@" ); }
+as_site() { ( cd "$PUB" && TMPDIR=$ROOT/tmp exec runuser -u "$U" -- env "HOME=$ROOT/tmp" "$@" ); } # HOME runuser подменяет сам
 site_php() { as_site "php$V" "$@"; }
 
 # php с параметрами из окружения: site_php_args СКРИПТ аргумент... ; @ИМЯ заменяется значением переменной
@@ -110,7 +110,8 @@ fetch() { # fetch АДРЕС ФАЙЛ [SHA256 или MD5: некоторые CMS
     chmod 644 "$2"
 }
 
-unpack() { # unpack АРХИВ ФАЙЛ-ПРИЗНАК: распаковать и перенести в public каталог, где лежит признак
+unpack() { # unpack АРХИВ ФАЙЛ-ПРИЗНАК [КАТАЛОГ]: распаковать и перенести в public каталог, где лежит признак;
+    # остальное содержимое архива - в КАТАЛОГ, если признак лежал в подкаталоге web
     local dir=$ROOT/tmp/ws-unpack src="" x
     rm -rf -- "$dir"
     run_cmd "распаковка" as_site unzip -q "$1" -d "$dir"
@@ -120,6 +121,10 @@ unpack() { # unpack АРХИВ ФАЙЛ-ПРИЗНАК: распаковать �
     [[ -n $src ]] || die "в архиве нет $2: формат изменился, установка невозможна"
     # Не cp каталог/. : он перенёс бы и права каталога, открыв public посреди установки
     run_cmd "перенос файлов" as_site find "$src" -mindepth 1 -maxdepth 1 -exec mv -t "$PUB" -- {} +
+    if [[ -n ${3:-} && ${src##*/} == web ]]; then
+        run_cmd "каталог программы" as_site mkdir -p "$3"
+        run_cmd "перенос файлов" as_site find "${src%/*}" -mindepth 1 -maxdepth 1 ! -name web -exec mv -t "$3" -- {} +
+    fi
     rm -rf -- "$dir"
 }
 
@@ -176,7 +181,6 @@ cms_install() {
     CMS_BUSY=""
     secret_set "$d" cms_state done cms_scheme "$SCHEME"
     rm -rf -- "$CMS_TMP"; CMS_TMP=""
-    CMS_CHANGED=yes
     say "${PROFILE[$P/label]} установлен. Вход: $SCHEME://$d/$(cms_admin "$d"; printf %s "$REPLY")"
     cms_probe "$d"
 }
@@ -188,16 +192,25 @@ cms_probe() { # отвечают ли главная и страница вхо�
     cms_admin "$d"
     for path in "" "$REPLY"; do
         code=$(curl -sk --noproxy '*' -m 60 -K - -o /dev/null -w '%{http_code}' --resolve "$d:$port:127.0.0.1" "$SCHEME://$d/$path" <<<"$auth") || code=000
+        if [[ $RULES == drupal && -z $path && $code == 403 ]]; then note "$d: главная закрыта для посетителей, пока вы не выберете её в админке Drupal"; continue; fi
         [[ $code =~ ^[23] ]] || warn "$d: страница /$path отвечает кодом $code. Журналы: /var/www/$d/logs, ${WEB_LOGS[${SRV[web]}]}"
     done
 }
 
 cms_deploy() {
     local d
-    CMS_CHANGED=no
+    CMS_CHANGED=no CMS_FAILED=""
     for d in "${SITE_LIST[@]}"; do
         [[ ${SITE[$d/enabled]} == yes ]] || continue
-        [[ ${SITE[$d/install_cms]} == no ]] || cms_install "$d"
+        if [[ ${SITE[$d/install_cms]} == yes ]]; then
+            secret_load "$d"
+            if [[ ${SECRET[cms_state]:-none} != "done" ]]; then
+                # Отдельно: сбой одного сайта не должен мешать остальным
+                run_isolated cms_install "$d"
+                if (( LAST_RC )); then CMS_FAILED+=" $d"; continue; fi
+                CMS_CHANGED=yes
+            fi
+        fi
         cms_https_sync "$d"
     done
 }

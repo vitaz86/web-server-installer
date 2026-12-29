@@ -25,7 +25,7 @@ make_stubs() { # один раз на прогон; своё состояние 
     stub id '[[ $1 == -nG ]] && echo $2 $(cat "$F/groups.$2" 2>/dev/null) || exec /usr/bin/id "$@"'
     stub getent 'case $1 in passwd) [[ -f $F/users/$2 ]] || exit 2; echo "$2:x:1:1::$(cat "$F/users/$2"):/x";; group) [[ -f $F/grp ]] || exit 2; echo "$2:x:1:$(paste -sd, "$F/grp")";; esac'
     stub chpasswd 'cat >> "$F/chpasswd"'
-    stub runuser 'shift 3; exec "$@"'
+    stub runuser 'shift 3; export HOME=/proc/nohome; exec "$@"'
     stub sshd '[[ $1 != -T || $# != 1 || -n ${SSH_NONE:-} ]] || printf "port %s\n" ${SSH_PORT:-22}; [[ $1 != -T ]] || { [[ -n ${SSH_NOINC:-} ]] || echo "forcecommand internal-sftp -u 0027 -d /public"; }'
     stub dpkg-query 'case $* in *Conffiles*) echo " /etc/nginx/sites-available/default $(md5sum < "$F/stock" | cut -d" " -f1)"
           for x in /etc/apache2/sites-available/000-default.conf /etc/caddy/Caddyfile; do echo " $x $(echo stock | md5sum | cut -d" " -f1)"; done;;
@@ -83,7 +83,7 @@ halt() { [[ ! -s $pid ]] || { kill -9 "$(cat "$pid")" 2>/dev/null; rm "$pid"; };
 case $1 in
     is-active) [[ -s $pid ]] && kill -0 "$(cat "$pid")" 2>/dev/null; exit ;;
     stop|disable) halt ;;
-    restart) halt; [[ -f $u ]] || exit 5
+    restart) halt; [[ -f $u && -z ${APP_FAIL:-} ]] || exit 5
         [[ -e $F$(sed -n 's/^ConditionPathExists=//p' "$u") ]] || exit 0
         for n in /proc/$$/fd/*; do n=${n##*/}; (( n < 3 || n == 255 )) || eval "exec $n>&-"; done
         set -a; for e in $(sed -n 's/^Environment=//p' "$u"); do eval "$e"; done
@@ -262,7 +262,7 @@ t_d_ssl_not_ready() {
     server; sadd a.ru static --ssl; has "нет записи A"; want 200 a.ru /
     /usr/bin/curl -sk --resolve "a.ru:$((PORT+1)):127.0.0.1" "https://a.ru:$((PORT+1))/" | grep -q a.ru || fail "нет HTTPS"
     ! grep -q ^certbot "$CALLS" || fail "лишний запрос"
-    DNS=a.ru CERT_FAIL=1 sok --yes ssl issue a.ru; has "пробный выпуск не прошёл"; want 200 a.ru /
+    DNS=a.ru CERT_FAIL=1 sno --yes ssl issue a.ru; has "пробный выпуск не прошёл"; want 200 a.ru /
     DNS="a.ru www.a.ru" sok --yes ssl issue a.ru; has "Сертификат получен"; want 301 a.ru /
     [[ $(grep -c '^certbot.*dry-run' "$CALLS") == 2 ]] || fail "нет пробного выпуска"
 }

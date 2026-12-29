@@ -34,6 +34,7 @@ t_n_update() {
 }
 t_n_rollback() { # сбой веб-сервера: новая служба убрана, прежняя работает
     server; app_port; sadd a.ru node --port $AP --start server.js; app_code a.ru; sok app restart a.ru; local u=$F/etc/systemd/system/ws-app-a_ru.service s; s=$(cat "$u")
+    APP_FAIL=1 sok --yes site set a.ru --start npm:x; has "приложение не запустилось"; APP_FAIL=1 sok --yes deploy; sok --yes site set a.ru --start server.js; want 200 a.ru /
     PHP_FAIL=1 sno --yes site add b.ru --profile php; [[ $s == "$(cat "$u")" ]] || fail файл; want 200 a.ru /
     sok --yes site set a.ru --start npm:serve; grep -q 'npm run serve' "$u" || fail "команда"; sok --yes site set a.ru --profile static; [[ ! -e $u ]] || fail "служба статического сайта"; want 200 a.ru /
 }

@@ -50,7 +50,12 @@ cms_setup_opencart3() {
     : | as_site tee "$PUB/config.php" "$PUB/admin/config.php" >/dev/null
     cms_setup_opencart
 }
-cms_setup_ocstore() { cms_setup_opencart3; }
+cms_setup_ocstore() {
+    cms_setup_opencart3
+    # Курсы загружаются при каждом входе в админку с сайта Нацбанка Украины. Если он отвечает не курсами, админка падает
+    sql <<<"UPDATE \`${SITE[$D/db_name]}\`.oc_setting SET value='0' WHERE \`key\`='config_currency_auto';"
+    note "$D: автообновление курсов валют выключено, включается в настройках магазина"
+}
 cms_setup_opencart() {
     local n db=${SITE[$D/db_name]}
     local -a lang=(--language en-gb)

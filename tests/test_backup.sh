@@ -92,6 +92,6 @@ t_b_node() { server; app_port; sadd a.ru node --port $AP --start server.js; app_
 t_b_doctor() {
     server; export DNS=a.ru; sadd a.ru php --db mariadb; echo hi > "$F/var/www/a.ru/public/index.html"; sok --yes site open a.ru; sok --yes backup create a.ru; : > "$F/active.cron"
     sv doctor; has "Nginx работает"; has "a.ru: отвечает, код 200"; has "ночные копии сайтов выключены"; hasnt "нет ни одной копии"; hasnt непредвиденный; [[ $RC == 0 || $OUT == *PHP2Shell* ]] || fail "$OUT"
-    rm "$F/active.php8.4-fpm"; echo '#' >> "$F/etc/nginx/conf.d/ws-site-a.ru.conf"; touch "$F/var/www/a.ru/public/w"; chmod 666 "$F/var/www/a.ru/public/w"; sno doctor; has "PHP 8.4 не работает"; has "изменены вручную"; has "доступны на запись всем"; has "исправить: ws site fix a.ru"
+    rm "$F/active.php8.4-fpm"; echo '#' >> "$F/etc/nginx/conf.d/ws-site-a.ru.conf"; touch "$F/var/www/a.ru/public/w"; chmod 666 "$F/var/www/a.ru/public/w"; mkdir -p "$F/var/www/a.ru/public/files/php"; chmod 777 "$F/var/www/a.ru/public/files/php"; sno doctor; hasnt "files/php"; has "PHP 8.4 не работает"; has "изменены вручную"; has "доступны на запись всем"; has "исправить: ws site fix a.ru"
 }
 t_b_menu() { server; sadd a.ru static; OUT=$(printf '%s\n' 6 2 да 6 1 7 8 15 | WS_INTERACTIVE=1 bash "$WS" 2>&1); has "a.ru: готово"; has "Подходящих сайтов нет"; has "==> Сайты"; hasnt непредвиденный; last a.ru; }

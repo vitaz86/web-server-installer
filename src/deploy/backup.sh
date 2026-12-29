@@ -609,6 +609,9 @@ site_adopt() { # ws site adopt ДОМЕН --profile ТИП --from КАТАЛОГ
         set_site "$d" db "$engine"
     elif [[ -n ${CONF_MAP[$rules]:-} ]]; then die "$d: в $FILL_FROM нет настроек ${PROFILE[${SITE[$d/profile]}/label]}. Проверьте --profile и --from"
     fi
+    if [[ $rules == drupal && ! -d $FILL_FROM/vendor && -d $FILL_FROM/../vendor ]]; then
+        die "$d: библиотеки Drupal лежат вне каталога сайта ($FILL_FROM/../vendor), такой сайт ws перенести не умеет"
+    fi
     # Готовый сайт не нужно закрывать паролем
     set_site "$d" locked no
 

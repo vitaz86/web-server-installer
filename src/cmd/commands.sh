@@ -255,7 +255,9 @@ cmd_ssl() {
             deploy_check
             deploy_plan
             confirm "Запросить сертификат для $DOMAIN?"
-            deploy ;;
+            deploy
+            ssl_select "$DOMAIN"
+            [[ $CERT_KIND == le ]] || die "$DOMAIN: сертификат не получен" ;;
         *) die "неизвестная команда: ws ssl $sub" ;;
     esac
 }

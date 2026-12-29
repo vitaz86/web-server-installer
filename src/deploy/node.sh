@@ -187,11 +187,15 @@ node_apply() { # после веб-сервера: старое приложен
         if gen_changed "$UNIT_DIR/$u"; then
             if [[ -n ${GEN_OLD[$UNIT_DIR/$u]:-} ]]; then NODE_RESTORE+=" $u"; else NODE_STARTED+=" $u"; fi
             run_cmd "автозапуск $d" systemctl enable "$u"
-            run_cmd "запуск $d" systemctl restart "$u"
+            app_start "$d" "$u"
         elif app_ready "$d" && ! svc_active "$u"; then
-            run_cmd "запуск $d" systemctl restart "$u"
+            app_start "$d" "$u"
         fi
     done
+}
+
+app_start() { # сломанное приложение - не повод отменять настройки всего сервера
+    try_cmd "запуск $1" systemctl restart "$2" || warn "$1: приложение не запустилось. Установить зависимости: ws app install $1, причина: ws app logs $1"
 }
 
 node_undo() { # из services_after_undo: файлы служб уже прежние

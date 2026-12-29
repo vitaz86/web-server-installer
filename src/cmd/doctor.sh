@@ -77,7 +77,8 @@ doc_site() {
     case $code in
         000) doc_bad "$d: сайт не отвечает" "ws deploy" ;;
         5*) doc_bad "$d: сайт отвечает ошибкой $code" "причина в /var/www/$d/logs и ${WEB_LOGS[${SRV[web]}]}" ;;
-        403|404) doc_warn "$d: главная страница отвечает кодом $code" "проверьте, загружены ли файлы в /var/www/$d/public" ;;
+        403) if [[ ${PROFILE[${SITE[$d/profile]}/rules]:-} != drupal ]]; then doc_warn "$d: главная страница отвечает кодом $code" "проверьте, загружены ли файлы в /var/www/$d/public"; fi ;;
+        404) doc_warn "$d: главная страница отвечает кодом $code" "проверьте, загружены ли файлы в /var/www/$d/public" ;;
     esac
     doc_cert "$d"
     if [[ ${SITE[$d/locked]} == no ]]; then
@@ -91,7 +92,8 @@ doc_site() {
     fi
     x=$(find "$dir" ! -user "$u" -print -quit 2>/dev/null) || x=""
     [[ -z $x ]] || doc_warn "$d: у части файлов чужой владелец (${x#"$PREFIX"})" "ws site fix $d"
-    x=$(find "$dir" ! -type l -perm -o+w -print -quit 2>/dev/null) || x=""
+    # files/php Drupal сам открывает на запись, посторонним его закрывают каталоги выше
+    x=$(find "$dir" -path '*/files/php' -prune -o ! -type l -perm -o+w -print -quit 2>/dev/null) || x=""
     [[ -z $x ]] || doc_warn "$d: файлы доступны на запись всем (${x#"$PREFIX"})" "ws site fix $d"
     if [[ ${SITE[$d/node]} != none ]]; then doc_app "$d"; fi
     (( bad != DOC_BAD + DOC_WARN )) || doc_ok "$d: отвечает, код $code"

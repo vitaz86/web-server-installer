@@ -40,7 +40,13 @@ cms_files_drupal() {
     read -r REL_VER REL_URL REL_SHA <<<"$best"
     [[ ${REL_SHA:-} =~ ^[0-9a-f]{32}$ && $REL_URL == https://ftp.drupal.org/files/projects/* ]] || die "не нашёл выпуск Drupal $major"
     fetch "$REL_URL" "$CMS_TMP/cms.zip" "$REL_SHA"
-    unpack "$CMS_TMP/cms.zip" core/includes/install.core.inc
+    unpack "$CMS_TMP/cms.zip" core/includes/install.core.inc "$ROOT/private/drupal/app"
+    if [[ -d $ROOT/private/drupal/app/vendor ]]; then
+        # С версии 12 библиотеки лежат рядом с корнем сайта, а не в нём, и ищут его в соседнем каталоге web
+        run_cmd "корень Drupal" as_site ln -sfn ../../../public "$ROOT/private/drupal/app/web"
+        run_cmd "библиотеки Drupal" as_site sed -i "s|__DIR__ *\\. *'/\\.\\./vendor/|dirname(__DIR__) . '/private/drupal/app/vendor/|" "$PUB/autoload.php" "$PUB/autoload_runtime.php"
+        grep -q "/private/drupal/app/vendor/" "$PUB/autoload.php" || die "$D: формат архива Drupal изменился, установка невозможна"
+    fi
     say "Drupal $REL_VER"
 }
 

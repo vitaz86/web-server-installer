@@ -180,6 +180,9 @@ deploy() {
     cms_deploy
     [[ $CMS_CHANGED == no ]] || configs_deploy   # задания планировщика
     f2b_deploy
+    if [[ -n $CMS_FAILED ]]; then
+        die "CMS не установлена:$CMS_FAILED. Остальное готово. Повторить: ws deploy. Отказаться от установки: ws site set ДОМЕН --no-install-cms"
+    fi
     rm -f -- "$LIB_DIR/pending"
     for d in "${SITE_LIST[@]}"; do
         secret_load "$d"

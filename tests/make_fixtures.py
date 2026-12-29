@@ -85,7 +85,8 @@ json.dump([{"name": n} for n in ("v3.0.4.1", "v3.0.3.7")], open(os.path.join(out
 md5 = lambda n: hashlib.md5(open(os.path.join(out, n), "rb").read()).hexdigest()
 xml = ""
 for v in ("12.0.1", "11.5.1", "12.1.0-beta1"):
-    z(f"drupal-{v}.zip", {f"drupal-{v}/" + k: t for k, t in {"index.php": "", "autoload.php": "<?php return 1;", "core/includes/install.core.inc": D, "sites/default/default.settings.php": "<?php\n"}.items()})
+    new = not v.startswith("11."); al = "<?php return require __DIR__ . '%s/vendor/autoload.php';" % ("/.." if new else "")
+    z(f"drupal-{v}.zip", {f"drupal-{v}/" + ("web/" if new and k[:6] != "vendor" else "") + k: t for k, t in {"index.php": "", "autoload.php": al, "autoload_runtime.php": al, "vendor/autoload.php": "<?php return is_dir(dirname(__DIR__) . '/web/core') || is_dir(dirname(__DIR__) . '/core') ? 1 : exit(1);", "core/includes/install.core.inc": D, "sites/default/default.settings.php": "<?php\n"}.items()})
     xml += f"<release><version>{v}</version><status>published</status><files>" + "".join(f"<file><url>https://ftp.drupal.org/files/projects/drupal-{v}.{e}</url><archive_type>{e}</archive_type><md5>{md5(f'drupal-{v}.zip')}</md5></file>" for e in ("tar.gz", "zip")) + "</files></release>"
 open(os.path.join(out, "current"), "w").write(f"<?xml version='1.0'?><project><releases>{xml}</releases></project>")
 z("inner.zip", {"index.php": "", "admin/index.php": "", "app/config/x": "", "install/index_cli.php": PS})

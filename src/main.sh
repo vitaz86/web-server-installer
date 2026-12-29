@@ -30,7 +30,7 @@ main() {
         fi
     fi
 
-    if [[ $SANDBOX == no && -e $LIB_DIR/pending && ${1:-} != deploy ]]; then
+    if [[ $SANDBOX == no && -e $LIB_DIR/pending && ${1:-} != deploy ]] && ! lock_busy; then
         warn "прошлое применение настроек не завершилось. Повторить: ws deploy, отменить: ws rollback"
     fi
 
